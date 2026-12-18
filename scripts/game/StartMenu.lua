@@ -7,6 +7,7 @@ local MenuText = require "game.MenuText"
 local TitleText = require "game.TitleText"
 local Transitions = require "game.Transitions"
 local ModernUI = require "game.ModernUI"
+local Update = require "game.Update"
 
 local W, H = Defines.W, Defines.H
 
@@ -57,6 +58,11 @@ function StartMenu.createScene(opts)
 
     self:_playEntrance((opts and opts.entranceDelay)
         or Transitions.DUR.scene / 2)
+
+    local updOk, updErr = pcall(function() Update.attach(self) end)
+    if not updOk then
+        print("[ReEngine] WARNING update attach: " .. tostring(updErr))
+    end
 
     _G.ReEngineMenuNav = function(action)
         if StartMenu.lastInstance == self then
@@ -239,7 +245,7 @@ function StartMenu:_init()
     self._bars = { top = { bar3, self._titleNode },
         bottom = { bar2, self._tipLabel } }
 
-    local ver = MenuText.ttfLabel("ReEngine  Build 109", 9,
+    local ver = MenuText.ttfLabel("ReEngine  Build 112", 9,
         MenuText.resolveTipFont())
     if ver then
         ver:setAnchorPoint(ax.p(1, 0.5))
