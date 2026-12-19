@@ -86,6 +86,15 @@ function GameOver.layoutFor(nOur, nEnemy, w, h)
     }
 end
 
+-- Name sits right of the small icon with a safe gap. The icon
+-- grows with the row pitch (1v1 rows are tall), so a fixed x
+-- slid under it there; 40 stays the floor so 3v3/5v5 rows keep
+-- their established position.
+function GameOver.nameXFor(layout, avatarW)
+    local avatarRight = 2 + (avatarW or 32) * layout.avatarScale
+    return math.max(40, avatarRight + 8), avatarRight
+end
+
 function GameOver.rowY(layout, isOur, i)
     local first = isOur and layout.ourFirstRowY
         or layout.enemyFirstRowY
@@ -223,9 +232,10 @@ function GameOver:_listResult()
             elseif resultScore >= 60 then rankFrame = "result_B.png"
             else rankFrame = "result_C.png" end
         end
-    elseif not isWin then
-        rankFrame = "result_Defeat.png"
     end
+    -- Defeat gets no rank art: the Persona DEFEAT title at the
+    -- top already says it, so the old result_Defeat.png word
+    -- under the portrait is gone (coin reward stays).
     self._rankFrame = rankFrame
 
     local coinBase, coinBonus = 0, 0
@@ -387,7 +397,9 @@ function GameOver:_buildReport(our, enemy, player)
             end
             local avatar = Util.sprite(hero._character .. "_small.png")
                 or Util.sprite("error_small.png")
+            local avatarW = 32
             if avatar then
+                avatarW = avatar:getContentSize().width or avatarW
                 avatar:setAnchorPoint(ax.p(0, 0.5))
                 avatar:setScale(L.avatarScale)
                 avatar:setPosition(2, L.pitch / 2)
@@ -396,13 +408,17 @@ function GameOver:_buildReport(our, enemy, player)
                 end
                 holder:addChild(avatar, 1)
             end
+            local nameX, avatarRight =
+                GameOver.nameXFor(L, avatarW)
             local nameColor = isMvp and UI.WHITE
                 or (isOur and { 0.94, 0.94, 0.96, 1 }
                     or { 0.78, 0.78, 0.84, 1 })
             local name = UI.fitLabel(
                 (hero._character or "?"):upper(), L.fontSize,
-                L.reportW * 0.34, nameColor)
-            UI.place(holder, name, 40, L.pitch / 2, 0, 0.5, 1)
+                math.min(L.reportW * 0.34,
+                    L.reportW * COLS[1].at - nameX - 10),
+                nameColor)
+            UI.place(holder, name, nameX, L.pitch / 2, 0, 0.5, 1)
             for _, col in ipairs(COLS) do
                 local lab = UI.label(
                     tostring(hero[col.key] or 0), L.fontSize,
@@ -437,6 +453,7 @@ function GameOver:_buildReport(our, enemy, player)
             self._rowInfo[#self._rowInfo + 1] = {
                 hero = hero, y = cy, isOur = isOur,
                 holder = holder, isMvp = isMvp,
+                nameX = nameX, avatarRight = avatarRight,
             }
             self._entrance[#self._entrance + 1] = {
                 node = holder,

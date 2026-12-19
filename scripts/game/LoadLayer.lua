@@ -1,48 +1,37 @@
--- Loading flow from the selected map to a ready battle.
+-- Seamless battle entry: no loading screen. The cloud cover
+-- from map confirm stays up, remaining battle work runs
+-- behind it through the preload queue (cover budget), and the
+-- clouds reveal the battle as soon as the work is done. Most
+-- of the work is already finished by then - standing sheets
+-- and folder frames at the logo, picked heroes' texture
+-- decode during character/map select - so what is left here
+-- is roster sheet registration, hero build and the map,
+-- packed by measured cost instead of one step per frame.
 local Defines = require "game.Defines"
 local KTools = require "game.KTools"
 local Audio = require "game.Audio"
 local Util = require "game.util"
 local Paths = require "game.Paths"
 local Transitions = require "game.Transitions"
-local MenuText = require "game.MenuText"
 local Xml = require "game.xml"
 local CharacterCheck = require "game.CharacterCheck"
+local Preload = require "game.Preload"
 
 local MugenStage = require "game.MugenStage"
-
-local W, H = Defines.W, Defines.H
 
 local LoadLayer = {}
 LoadLayer.__index = LoadLayer
 
 local ENTRY = {
-    budgetMs = 12,
-
-    minShow = 1.75,
-    bowOut = 0.25,
+    -- Cover budget: behind full cloud cover only the cloud
+    -- animation shares the frame (see game.Preload).
+    budgetMs = Preload.BUDGET.cover,
     battleFade = 0.85,
-
     startAt = 0.35,
 }
 LoadLayer.ENTRY = ENTRY
 
-local PER_NAME_EXTRAS = {
-    Jiraiya = { chars = { "SageJiraiya" }, ogg = { "SageJiraiya" } },
-
-    SageJiraiya = { chars = { "Jiraiya" } },
-
-    Kankuro = { chars = { "Karasu", "Sanshouuo", "Saso" } },
-    Chiyo = { chars = { "Parents" } },
-    Kakuzu = { chars = { "MaskRaidon", "MaskFudon", "MaskKadon" } },
-    Naruto = { chars = { "RikudoNaruto", "SageNaruto", "Kurama" }, ogg = { "SageNaruto", "RikudoNaruto" } },
-    Lee = { chars = { "RockLee" } },
-    Tsunade = { chars = { "Slug" } },
-    Kakashi = { chars = { "DogWall" } },
-    Deidara = { chars = { "Centipede" } },
-    Sasuke = { chars = { "ImmortalSasuke" }, ogg = { "ImmortalSasuke" } },
-    Kiba = { chars = { "Akamaru" } },
-}
+local PER_NAME_EXTRAS = Preload.PER_NAME_EXTRAS
 
 local FLOG_SHEETS = {
     "asset/Hero/Flog/KotetsuFlog.plist",
@@ -83,6 +72,8 @@ function LoadLayer.loadTip(seed)
     return LoadLayer.pickTip(LoadLayer.parseTips(text), seed)
 end
 
+local battleSeq = 0
+
 function LoadLayer.start(opts)
 
     if __rust and __rust.set_at_main_menu then
@@ -92,15 +83,118 @@ function LoadLayer.start(opts)
         isRandomChar = opts.isRandomChar, mode = opts.mode,
         stageName = opts.stageName, _tipSeed = opts.tipSeed }, LoadLayer)
     LoadLayer.lastInstance = self
+    self._seamless = true
     Audio.stopMusic()
 
     self._sheetJournal = Util.beginSheetJournal()
     self._summonTally = { sheet = 0, caster = 0, individual = 0,
         missing = 0 }
-    self.node = ax.Node:create()
-    self:_initVisuals()
+    self._steps = {}
+    self._skippedSteps = 0
+    self._frames = 0
+    self._elapsed = 0
+    self._workMs = 0
+    self._worst = { name = "-", ms = 0 }
+    battleSeq = battleSeq + 1
+    self._tag = "battle" .. battleSeq
 
-    for _, entry in ipairs(self:_individualHeroes()) do
+    -- The only visual: the cloud cover itself, already closed
+    -- by the map-confirm animation. No bars, tip, spinner or
+    -- text - the player goes from map confirm to battle.
+    self.node = ax.Node:create()
+    self._clouds = Transitions.cloudLayer(self.node, 1, 0)
+
+    print("[ReEngine] battle engine: lua (mode "
+        .. tostring(self.mode and self.mode.kind)
+        .. (Defines.stageId
+            and (", mugen stage " .. tostring(Defines.stageName)
+                .. (Defines.stageFloorStem
+                    and (", lantai TMX stem "
+                        .. Defines.stageFloorStem) or ""))
+            or "") .. ")")
+
+    -- Remaining work queues at cover priority. Step-list
+    -- construction is itself chunked into steps (summon XML
+    -- scan per hero): building the whole list synchronously
+    -- was the worst frame of the old loading entry.
+    Preload.start()
+    local mugenStep = MugenStage.loadStep(self)
+    if mugenStep then
+        mugenStep.cat = mugenStep.cat or "Loading map asset"
+        mugenStep.heavy = true
+        mugenStep.est = mugenStep.est or 8
+        self:_enqueue(mugenStep)
+    end
+    -- Sprite-mode check parses each hero plist+XML; one step
+    -- per hero so it cannot stack into a single long frame.
+    local seenMode = {}
+    for _, hero in ipairs(self.heros or {}) do
+        local name = hero.character
+        if name and not seenMode[name] then
+            seenMode[name] = true
+            self:_enqueue({
+                name = "sprite mode " .. name,
+                cat = "Loading character asset",
+                heavy = true, est = 4,
+                fn = function() self:_logSpriteMode(name) end,
+            })
+        end
+    end
+    for _, step in ipairs(self:_preloadSteps()) do
+        self:_enqueue(step)
+    end
+
+    local scene = ax.Scene:create()
+    scene:addChild(self.node)
+    self._scene = scene
+    self.node:scheduleUpdateWithPriorityLua(function(dt)
+        self:_tick(dt or 0)
+    end, 0)
+    Preload.setMode("cover")
+    Preload.whenDone(self._tag, function()
+        self:_finishLoading()
+    end)
+    local director = ax.Director:getInstance()
+    local running = director:getRunningScene()
+    if opts.fromClouds or opts.fromBlack or not running then
+        director:replaceScene(scene)
+    else
+        Transitions.cloudCover(running,
+            Transitions.DUR.cloudCover, function()
+                director:replaceScene(scene)
+            end)
+    end
+    return self
+end
+
+-- Queue one battle-entry step: cover priority, tagged so
+-- completion enters the battle, timed for the entry log.
+-- Keyed steps already done in an earlier phase (standing
+-- sheets at the logo, voices during select) are skipped -
+-- that skip is the seamless win, counted in the log.
+function LoadLayer:_enqueue(step)
+    step.prio = step.prio or 0
+    step.tag = self._tag
+    local fn = step.fn
+    step.fn = function()
+        local t0 = os.clock and os.clock() or 0
+        local res = fn()
+        local ms = ((os.clock and os.clock() or 0) - t0) * 1000
+        self._workMs = self._workMs + ms
+        if ms > self._worst.ms then
+            self._worst = { name = step.name, ms = ms }
+        end
+        return res
+    end
+    self._steps[#self._steps + 1] = step
+    if not Preload.enqueue(step) then
+        self._skippedSteps = self._skippedSteps + 1
+    end
+end
+
+function LoadLayer:_logSpriteMode(name)
+    local entry = self:_individualHero(name)
+    if entry then
         local offsetNote = entry.offsetSegments
             and string.format(", offset.txt aktif: %d segmen",
                 entry.offsetSegments) or ""
@@ -118,151 +212,84 @@ function LoadLayer.start(opts)
                 entry.name, entry.count, offsetNote))
         end
     end
-
-    print("[ReEngine] battle engine: lua (mode "
-        .. tostring(self.mode and self.mode.kind)
-        .. (Defines.stageId
-            and (", mugen stage " .. tostring(Defines.stageName)
-                .. (Defines.stageFloorStem
-                    and (", lantai TMX stem "
-                        .. Defines.stageFloorStem) or ""))
-            or "") .. ")")
-    self._steps = self:_preloadSteps()
-
-    local mugenStep = MugenStage.loadStep(self)
-    if mugenStep then
-        table.insert(self._steps, 1, mugenStep)
-    end
-    self._stepAt = 0
-    self._frames = 0
-    self._workMs = 0
-    self._worst = { name = "-", ms = 0 }
-    self._stepLog = {}
-    local scene = ax.Scene:create()
-    scene:addChild(self.node)
-    self._scene = scene
-    self.node:scheduleUpdateWithPriorityLua(function(dt)
-        self:_tick(dt or 0)
-    end, 0)
-    local director = ax.Director:getInstance()
-    local running = director:getRunningScene()
-    if opts.fromClouds or opts.fromBlack or not running then
-        director:replaceScene(scene)
-    else
-        Transitions.cloudCover(running,
-            Transitions.DUR.cloudCover, function()
-                director:replaceScene(scene)
-            end)
-    end
-    return self
-end
-
-function LoadLayer:_initVisuals()
-    local node = self.node
-    self._clouds = Transitions.cloudLayer(node, 1, 0)
-
-    self._stageName = self.stageName
-
-    local chrome = ax.Node:create()
-    node:addChild(chrome, 1)
-    self._chrome = chrome
-
-    local bar2 = Util.imageSprite("menu_bar2.png") or Util.sprite("menu_bar2.png")
-    local barH = 25
-    if bar2 then
-        bar2:setAnchorPoint(ax.p(0, 0))
-        bar2:setPosition(0, 0)
-        Util.coverWidth(bar2, W)
-        node:addChild(bar2, 2)
-        barH = bar2:getContentSize().height * bar2:getScaleY()
-    end
-    local bar3 = Util.imageSprite("menu_bar3.png") or Util.sprite("menu_bar3.png")
-    if bar3 then
-        local bs = bar3:getContentSize()
-        bar3:setAnchorPoint(ax.p(0, 0))
-        bar3:setPosition(0, H - bs.height)
-        Util.coverWidth(bar3, W)
-        node:addChild(bar3, 2)
-    end
-    self._tip = LoadLayer.loadTip(self._tipSeed)
-    if self._tip then
-        local lab = MenuText.ttfLabel("Tip: " .. self._tip, 11,
-            MenuText.resolveTipFont())
-        if lab then
-            lab:setAnchorPoint(ax.p(0.5, 0.5))
-            lab:setPosition(W / 2, barH / 2)
-            lab:setTextColor(ax.c4b(240, 240, 240, 255))
-
-            local w = lab:getContentSize().width
-            if w > W - 36 then lab:setScale((W - 36) / w) end
-            node:addChild(lab, 3)
-            self._tipLabel = lab
-        end
-    end
-    self._barH = barH
-
-    local function hairline(y)
-        local d = ax.DrawNode:create()
-        d:drawSolidRect(ax.p(0, 0), ax.p(W, 1),
-            ax.c4f(0.91, 0.75, 0.38, 0.38))
-        d:setPosition(0, y)
-        node:addChild(d, 2)
-        return d
-    end
-    local topH = bar3 and bar3:getContentSize().height or 30
-    self._bars = { top = { bar3, hairline(H - topH) },
-        bottom = { bar2, hairline(barH), self._tipLabel } }
-    Transitions.slideBarsIn(self._bars)
 end
 
 function LoadLayer:_finishLoading()
     if self._done then return end
     self._done = true
-    local dur = ENTRY.bowOut
-    Transitions.slideBarsOut(self._bars, { dur = dur })
-    Transitions.fadeOut(self._chrome, dur, { onDone = function()
-        self:_enterBattle()
-    end })
+    Preload.setMode("idle")
+    self:_enterBattle()
+end
+
+-- Per-hero sprite-mode entry (individual/mixed PNG heroes),
+-- computed one hero at a time so battle entry can slice the
+-- plist+XML parsing across frames.
+function LoadLayer:_individualHero(name)
+    self._individualHeroCache = self._individualHeroCache or {}
+    local hit = self._individualHeroCache[name]
+    if hit ~= nil then return hit or nil end
+    local ok, mode, count, offsetSegments = pcall(
+        CharacterCheck.spriteMode, name)
+    local entry = nil
+    if ok and (mode == "individual" or mode == "campuran") then
+        entry = { name = name, mode = mode, count = count or 0,
+            offsetSegments = offsetSegments }
+    end
+    self._individualHeroCache[name] = entry or false
+    return entry
 end
 
 function LoadLayer:_individualHeroes()
-    if self._individualHeroesCache then
-        return self._individualHeroesCache
-    end
     local out, seen = {}, {}
     for _, hero in ipairs(self.heros or {}) do
         local name = hero.character
         if name and not seen[name] then
             seen[name] = true
-            local ok, mode, count, offsetSegments = pcall(
-                CharacterCheck.spriteMode, name)
-            if ok and (mode == "individual" or mode == "campuran") then
-                out[#out + 1] = { name = name, mode = mode,
-                    count = count or 0,
-                    offsetSegments = offsetSegments }
-            end
+            local entry = self:_individualHero(name)
+            if entry then out[#out + 1] = entry end
         end
     end
-    self._individualHeroesCache = out
     return out
 end
 
 local summonScanCache = setmetatable({}, { __mode = "k" })
 
--- Budgeted preload steps, so loading shows real progress without hitching.
+-- Budgeted preload steps, so loading shows real progress without
+-- hitching. Each step carries the category text shown bottom-right
+-- and a heavy flag: heavy steps (sheet registration/decode, hero
+-- build, map) run alone in a frame, light steps share the budget.
+-- Everything the battle can touch is preloaded up front here:
+-- character/skill/summon sheets, UI + pause/result frames, effect
+-- and HP-bar sheets, gear/nameplate/ougis sheets, and audio
+-- folders; the battle build then appends map/hero/tower/backdrop
+-- and the per-sheet decode sweep (see _buildBattleScene).
+-- Remaining battle-entry steps. Keyed steps (standing
+-- sheets, folder frames, voices) dedup against the logo /
+-- idle preload phases and are skipped when already done;
+-- roster sheet registration always runs here, in roster
+-- order, because frame names collide across heroes and the
+-- battle roster must win its own names. Cost estimates feed
+-- the cover-budget packing (host-measured: hero sheet ~8 ms,
+-- skill sheet ~2 ms, summon ~4 ms).
 function LoadLayer:_preloadSteps()
     local steps = {}
 
     local seenStep = {}
-    local function step(name, fn, key)
-        key = key or name
-        if seenStep[key] then return end
-        seenStep[key] = true
-        steps[#steps + 1] = { name = name, fn = fn }
+    local function step(name, fn, key, cat, heavy, est)
+        if key then
+            if seenStep[key] then return end
+            seenStep[key] = true
+        end
+        steps[#steps + 1] = { name = name, fn = fn, key = key,
+            cat = cat or "Loading battle asset",
+            heavy = heavy, est = est }
     end
-    local function sheet(name, rel)
-        step(name, function() Util.loadSheet(rel) end,
-            "sheet:" .. rel)
+    local function sheet(name, rel, cat, est)
+        step(name, function()
+            Util.loadSheet(rel)
+            Util.prefetchSheetTexture(rel)
+        end, "sheet:" .. rel,
+            cat or "Loading character asset", true, est or 10)
     end
     local seenHero, uniqueNames = {}, {}
     for _, hero in ipairs(self.heros or {}) do
@@ -272,13 +299,13 @@ function LoadLayer:_preloadSteps()
             uniqueNames[#uniqueNames + 1] = name
             if name ~= "Kiba" and name ~= "Kakuzu" then
                 sheet("skill sheet " .. name,
-                    "asset/Hero/Skills/" .. name .. "_Skill.plist")
+                    "asset/Hero/Skills/" .. name .. "_Skill.plist",
+                    "Loading skill asset", 3)
             end
-            step("sheet " .. name, function()
+            step("voices " .. name, function()
                 KTools.prepareFileOGG(name)
-                Util.loadSheet(Paths.heroDir(name)
-                    .. "/" .. name .. ".plist")
-            end, "sheet:" .. Paths.heroDir(name)
+            end, "voices:" .. name, "Loading audio asset", false, 1)
+            sheet("sheet " .. name, Paths.heroDir(name)
                 .. "/" .. name .. ".plist")
             local extras = PER_NAME_EXTRAS[name]
             if extras then
@@ -291,7 +318,8 @@ function LoadLayer:_preloadSteps()
                     local o = ogg
                     step("voices " .. o, function()
                         KTools.prepareFileOGG(o)
-                    end, "voices:" .. o)
+                    end, "voices:" .. o, "Loading audio asset",
+                        false, 1)
                 end
             end
         end
@@ -299,11 +327,10 @@ function LoadLayer:_preloadSteps()
     if self.isHardCore then
         for _, name in ipairs({ "Roshi", "Han" }) do
             local n = name
-            step("sheet " .. n, function()
-                Util.loadSheet(Paths.heroDir(n)
-                    .. "/" .. n .. ".plist")
+            step("voices " .. n, function()
                 KTools.prepareFileOGG(n)
-            end, "sheet:" .. Paths.heroDir(n)
+            end, "voices:" .. n, "Loading audio asset", false, 1)
+            sheet("sheet " .. n, Paths.heroDir(n)
                 .. "/" .. n .. ".plist")
         end
     end
@@ -313,67 +340,112 @@ function LoadLayer:_preloadSteps()
     if not noFlogs then
         for _, rel in ipairs(FLOG_SHEETS) do
             sheet("flog sheet "
-                .. (rel:match("([^/]+)%.plist$") or rel), rel)
+                .. (rel:match("([^/]+)%.plist$") or rel), rel,
+                nil, 4)
         end
     end
 
-    do
-        local seen, queue = {}, {}
-        local function scanXml(rel)
-            local parsed = Xml.loadFile(Util.path(rel))
-            local found = summonScanCache[parsed]
-            if not found then
-                found = {}
-                for _, action in ipairs(parsed.actions or {}) do
-                    for _, item in ipairs(action.items or {}) do
-                        if item.kind == "event" and item.value
-                            and item.value ~= "" then
-                            if item.key == "setMon"
-                                or item.key == "setMonGo" then
-                                found[#found + 1] = { kind = "Monster",
-                                    name = item.value }
-                            elseif item.key == "setBullet" then
-                                found[#found + 1] = { kind = "Bullet",
-                                    name = item.value }
-                            end
-                        end
+    -- Summon discovery is chunked: one scan step per hero,
+    -- each enqueueing its summon steps (which scan their own
+    -- XML for transitive summons). All at cover priority 0,
+    -- ahead of the battle-scene step at priority 1, so every
+    -- summon sheet is registered before heroes are built -
+    -- without paying the whole scan in the confirm frame.
+    self._seenSummons = {}
+    for _, name in ipairs(uniqueNames) do
+        local n = name
+        step("summon scan " .. n, function()
+            self:_scanSummons(Paths.heroDir(n)
+                .. "/" .. n .. ".xml")
+        end, nil, "Loading summon asset", false, 3)
+    end
+    -- UI / effect / standing sheets the battle, pause and
+    -- result screens draw; normally already done at the logo.
+    for _, rel in ipairs({
+        "asset/Effect/SkillEffect.plist",
+        "asset/Effect/DamageEffect.plist",
+        "asset/Effect/Shadows.plist",
+    }) do
+        sheet("effect sheet " .. rel, rel,
+            "Loading effect asset", 4)
+    end
+    for _, rel in ipairs({
+        "asset/Hero/hpBar/hpBar.plist",
+        "asset/Hero/hpBar/flogBar.plist",
+        "asset/UI/Plist/NamePlate.plist",
+        "asset/UI/Plist/Ougis.plist",
+        "asset/UI/Plist/Map.plist",
+        "asset/UI/Plist/Gears.plist",
+    }) do
+        sheet("ui sheet " .. rel, rel, "Loading UI asset", 4)
+    end
+    for _, name in ipairs({ "ui", "menu", "result" }) do
+        local jobName = name
+        local job = nil
+        step(jobName .. " frames", function()
+            job = job or Util.folderFramesJob(jobName)
+            return job(3)
+        end, "frames:" .. jobName, "Loading UI asset",
+            false, 3)
+    end
+    step("effect voices", function()
+        KTools.prepareFileOGG("Effect")
+        KTools.prepareFileOGG("Ougis")
+        KTools.prepareFileOGG("Menu")
+        KTools.prepareFileOGG("Intro")
+    end, "effect voices", "Loading audio asset", false, 2)
+    local battleScene = { name = "battle scene",
+        cat = "Loading battle asset", heavy = true, est = 6,
+        prio = 1,
+        fn = function() self:_buildBattleScene() end }
+    steps[#steps + 1] = battleScene
+    return steps
+end
+
+function LoadLayer:_scanSummons(rel)
+    local parsed = Xml.loadFile(Util.path(rel))
+    local found = summonScanCache[parsed]
+    if not found then
+        found = {}
+        for _, action in ipairs(parsed.actions or {}) do
+            for _, item in ipairs(action.items or {}) do
+                if item.kind == "event" and item.value
+                    and item.value ~= "" then
+                    if item.key == "setMon"
+                        or item.key == "setMonGo" then
+                        found[#found + 1] = { kind = "Monster",
+                            name = item.value }
+                    elseif item.key == "setBullet" then
+                        found[#found + 1] = { kind = "Bullet",
+                            name = item.value }
                     end
                 end
-                summonScanCache[parsed] = found
             end
-            for _, e in ipairs(found) do queue[#queue + 1] = e end
         end
-        for _, name in ipairs(uniqueNames) do
-            scanXml(Paths.heroDir(name) .. "/" .. name .. ".xml")
-        end
-        local qi = 1
-        while qi <= #queue do
-            local e = queue[qi]; qi = qi + 1
-            local key = e.kind .. "/" .. e.name
-            if not seen[key] then
-                seen[key] = true
-                local kind, name = e.kind, e.name
-                step("summon " .. key, function()
-
+        summonScanCache[parsed] = found
+    end
+    for _, e in ipairs(found) do
+        local key = e.kind .. "/" .. e.name
+        if not self._seenSummons[key] then
+            self._seenSummons[key] = true
+            local kind, name = e.kind, e.name
+            self:_enqueue({
+                name = "summon " .. key,
+                key = "summon:" .. key,
+                cat = "Loading summon asset",
+                heavy = true, est = 4,
+                fn = function()
                     local status = Util.loadSummonSheet(name, kind)
                     local tally = self._summonTally
                     if tally and tally[status] then
                         tally[status] = tally[status] + 1
                     end
-                    Xml.loadFile(Util.path(Paths.get("Hero",
-                        kind .. "/" .. name .. ".xml")))
-                end, "summon:" .. key)
-                scanXml(Paths.get("Hero",
-                    kind .. "/" .. name .. ".xml"))
-            end
+                    self:_scanSummons(Paths.get("Hero",
+                        kind .. "/" .. name .. ".xml"))
+                end,
+            })
         end
     end
-    step("effect voices", function()
-        KTools.prepareFileOGG("Effect")
-        KTools.prepareFileOGG("Ougis")
-    end)
-    step("battle scene", function() self:_buildBattleScene() end)
-    return steps
 end
 
 -- Builds the battle scene once preload finishes; battle starts on enter.
@@ -414,34 +486,53 @@ function LoadLayer:_buildBattleScene()
         game.endlessMinutes = self.mode.endlessMinutes
         game.endlessRespawn = self.mode.endlessRespawn
     end
+    -- Battle build steps get categories/heavy flags here; the
+    -- step list itself comes from GameLayer:initHerosSteps.
+    -- Priority 1: after every priority-0 registration/scan
+    -- step, in build order among themselves.
+    local catOf = {
+        map = "Loading map asset", towers = "Loading map asset",
+        effects = "Loading effect asset",
+        ["hp bars"] = "Loading UI asset",
+    }
+    local estOf = { map = 6, towers = 4, effects = 2,
+        ["hp bars"] = 2, kaichang = 1 }
     for _, s in ipairs(game:initHerosSteps(self.heros)) do
-        self._steps[#self._steps + 1] = s
+        s.cat = catOf[s.name] or "Loading character asset"
+        s.heavy = s.name ~= "kaichang"
+        s.est = estOf[s.name] or 6
+        s.prio = 1
+        self:_enqueue(s)
     end
-    self._steps[#self._steps + 1] = { name = "backdrop",
-        fn = function() bgLayer:initBg() end }
+    self:_enqueue({ name = "backdrop",
+        cat = "Loading map asset", heavy = true, est = 4,
+        prio = 1,
+        fn = function() bgLayer:initBg() end })
     if game.testing then
-        self._steps[#self._steps + 1] = { name = "testing arena",
-            fn = function() self:_setupTesting(game, hud) end }
+        self:_enqueue({ name = "testing arena",
+            cat = "Loading battle asset", heavy = true, est = 2,
+            prio = 1,
+            fn = function() self:_setupTesting(game, hud) end })
     end
 
     self._prepareStats = { sheets = 0, decoded = 0, ready = 0,
         unsupported = 0, failed = 0, ms = 0 }
     self._prepareAt = 0
-    self._steps[#self._steps + 1] = { name = "prepare batch",
-        fn = function()
-            local n = Util.prepareSheets(self._sheetJournal)
-            if n > 0 then
-                print("[ReEngine] prepare batch: " .. n
-                    .. " sheet(s) decoded in parallel")
-            end
-        end }
-    self._steps[#self._steps + 1] = self:_prepareSweepStep()
-    self._steps[#self._steps + 1] = { name = "prepare summary",
-        fn = function() self:_prepareSummary() end }
+    -- Final decode guarantee, sliced: one sheet per chunk.
+    -- Sheets urgent-decoded during select are already pending
+    -- or on the GPU and just get marked prepared; only a
+    -- rushed entry pays a synchronous decode here, behind the
+    -- clouds. Summary at priority 2 runs after every chunk.
+    self:_enqueue(self:_prepareSweepStep())
+    self:_enqueue({ name = "prepare summary",
+        cat = "Loading battle asset", est = 1, prio = 2,
+        fn = function() self:_prepareSummary() end })
 end
 
 function LoadLayer:_prepareSweepStep()
-    local step = { name = "prepare sheets" }
+    local step = { name = "prepare sheets",
+        cat = "Loading character asset", heavy = true,
+        est = 5, prio = 1 }
     step.fn = function()
         local journal = self._sheetJournal or {}
         self._prepareAt = (self._prepareAt or 0) + 1
@@ -465,9 +556,9 @@ function LoadLayer:_prepareSweepStep()
             end
         end
         if self._prepareAt < #journal then
-            table.insert(self._steps, self._stepAt + 2,
-                self:_prepareSweepStep())
+            return "more"
         end
+        return nil
     end
     return step
 end
@@ -506,53 +597,24 @@ end
 function LoadLayer:_tick(dt)
     self._elapsed = (self._elapsed or 0) + dt
     if self._done then return end
-    if self._workDone then
-
-        if self._elapsed >= ENTRY.minShow then
-            self:_finishLoading()
-        end
-        return
-    end
     self._frames = self._frames + 1
-    if self._frames < 2 then return end
-
-    local now = os.clock or function() return 0 end
-    local frameStart = now()
-    local ran = 0
-    while self._stepAt < #self._steps do
-        local s = self._steps[self._stepAt + 1]
-        local t0 = now()
-        local ok, err = pcall(s.fn)
-        local ms = (now() - t0) * 1000
-        ran = ran + 1
-        self._stepAt = self._stepAt + 1
-        self._workMs = self._workMs + ms
-        self._stepLog[#self._stepLog + 1] = { name = s.name, ms = ms }
-        if ms > self._worst.ms then self._worst = { name = s.name, ms = ms } end
-        if not ok then
-
-            print("[ReEngine] WARNING battle load step '" .. s.name
-                .. "' raised: " .. tostring(err))
-        end
-        if (now() - frameStart) * 1000 >= ENTRY.budgetMs
-            or (not os.clock and ran >= 1) then break end
-    end
-    if self._stepAt >= #self._steps then
-        self._workDone = true
-        self._workDoneAt = self._elapsed
-        if self._elapsed >= ENTRY.minShow then
-
-            self:_finishLoading()
-        end
+    -- The director scheduler normally pumps the preload queue
+    -- (it survives scene changes); pump here only as fallback.
+    if not Preload.schedulerDriven() then
+        Preload.pump(dt)
     end
 end
 
 function LoadLayer:_enterBattle()
     local game, scene = self._game, self._battleScene
+    local pst = Preload.stats()
     print(string.format(
-        "[ReEngine] battle load: %d steps, %.0f ms of work over %d frames"
-        .. " (worst step %s %.0f ms), shown %.2f s",
-        #self._steps, self._workMs, self._frames,
+        "[ReEngine] battle load: %d steps (%d already preloaded),"
+        .. " %.0f ms of work over %d frames behind clouds"
+        .. " (cover budget %.0f ms/frame, worst preload frame"
+        .. " %.0f ms, worst step %s %.0f ms), cover %.2f s",
+        #self._steps, self._skippedSteps, self._workMs,
+        self._frames, ENTRY.budgetMs, pst.worstFrameMs,
         self._worst.name, self._worst.ms, self._elapsed or 0))
     if not game or not scene then
         print("[ReEngine] WARNING battle load: no battle scene was built")

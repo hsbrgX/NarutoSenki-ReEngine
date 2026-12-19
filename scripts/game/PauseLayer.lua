@@ -382,10 +382,23 @@ function PauseLayer:_onBackToGameMode()
 end
 
 function PauseLayer:_onBackToMenu()
+    -- Back To Menu mid-battle is a defeat, not a clean exit:
+    -- pop the pause scene, then the battle opens its DEFEAT
+    -- result screen (its own BACK TO MENU button exits clean).
+    -- Only a battle that never started falls back to the menu.
+    local gl = self.GL
+    if gl and gl._started and not gl._gameOverFired
+        and gl.onBackToMenuDefeat then
+        print("[ReEngine] pause: back to menu (defeat result)")
+        self:_leaveThroughBlack(function(g)
+            g:onBackToMenuDefeat()
+        end)
+        return
+    end
     print("[ReEngine] pause: back to menu")
-    self:_leaveThroughBlack(function(gl)
+    self:_leaveThroughBlack(function(g)
         local StartMenu = require "game.StartMenu"
-        landClean(gl, StartMenu.createScene())
+        landClean(g, StartMenu.createScene())
     end)
 end
 

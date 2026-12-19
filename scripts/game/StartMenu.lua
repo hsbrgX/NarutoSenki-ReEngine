@@ -245,7 +245,7 @@ function StartMenu:_init()
     self._bars = { top = { bar3, self._titleNode },
         bottom = { bar2, self._tipLabel } }
 
-    local ver = MenuText.ttfLabel("ReEngine  Build 112", 9,
+    local ver = MenuText.ttfLabel("ReEngine", 9,
         MenuText.resolveTipFont())
     if ver then
         ver:setAnchorPoint(ax.p(1, 0.5))
@@ -551,12 +551,6 @@ function StartMenu:_confirm()
     if id == "freeBattle" or id == "watchMode" or id == "setting" then
 
         self._confirming = true
-        local band = ax.DrawNode:create()
-        band:drawSolidRect(ax.p(-14, -H * 0.75), ax.p(14, H * 0.75),
-            ax.c4f(0.90, 0.02, 0.10, 0.92))
-        band:setRotation(18)
-        band:setPosition(-70, H / 2)
-        self.node:addChild(band, 900)
         local open
         if id == "freeBattle" then
             open = function() self:_openModePopup() end
@@ -572,15 +566,41 @@ function StartMenu:_confirm()
                 end
             end
         end
-        band:runAction(ax.Sequence:create({
-            easedMoveTo(0.30, ax.p(W * 0.55, H / 2)),
-            ax.CallFunc:create(function()
-                self._confirming = false
-                open()
-            end),
-            easedMoveTo(0.28, ax.p(W + 90, H / 2)),
-            ax.CallFunc:create(function() band:removeFromParent() end),
-        }))
+        if id == "setting" then
+            local band = ax.DrawNode:create()
+            band:drawSolidRect(ax.p(-14, -H * 0.75), ax.p(14, H * 0.75),
+                ax.c4f(0.90, 0.02, 0.10, 0.92))
+            band:setRotation(18)
+            band:setPosition(-70, H / 2)
+            self.node:addChild(band, 900)
+            band:runAction(ax.Sequence:create({
+                easedMoveTo(0.30, ax.p(W * 0.55, H / 2)),
+                ax.CallFunc:create(function()
+                    self._confirming = false
+                    open()
+                end),
+                easedMoveTo(0.28, ax.p(W + 90, H / 2)),
+                ax.CallFunc:create(function()
+                    band:removeFromParent()
+                end),
+            }))
+        else
+            -- The sweeping band settles at the overlay divider and
+            -- stays there as its border; the popup adopts this
+            -- same node instead of drawing a second slash.
+            self._slashState = Transitions.slashSettle(self.node, {
+                x = W * 0.545, z = 900,
+                onSettled = function(state)
+                    self._confirming = false
+                    self._pendingSlash = state
+                    open()
+                    if self._pendingSlash == state then
+                        self._pendingSlash = nil
+                        state.release()
+                    end
+                end,
+            })
+        end
     elseif id == "freeBattle" then
         self:_openModePopup()
     elseif id == "watchMode" then
@@ -754,48 +774,119 @@ local function personaBackdrop(layer)
     dim:setContentSize(ax.size(W, H))
     layer:addChild(dim, 0)
     Util.touchable(dim, function() end)
-    local dots = ax.DrawNode:create()
-    for gy = 0, 8 do
-        for gx = 0, 12 do
-            if (gx + gy) % 2 == 0 then
-                local x = W * 0.58 + gx * 17
-                local y = 12 + gy * 17
-                dots:drawSolidRect(ax.p(x, y), ax.p(x + 2.2, y + 2.2),
-                    ax.c4f(PERSONA_RED[1], PERSONA_RED[2],
-                        PERSONA_RED[3], 0.32))
-            end
-        end
-    end
-    layer:addChild(dots, 1)
-    local slash = ax.DrawNode:create()
-    slash:drawSolidRect(ax.p(-13, -H * 0.78), ax.p(13, H * 0.78),
-        ax.c4f(PERSONA_RED[1], PERSONA_RED[2], PERSONA_RED[3], 1))
-    slash:setRotation(18)
-    slash:setPosition(W * 0.545, H / 2)
-    layer:addChild(slash, 1)
+    layer._personaDots = Transitions.runningDots(layer,
+        { slashX = W * 0.545, z = 1 })
+    local slash = Transitions.slashBand(layer, W * 0.545, { z = 1 })
     layer._personaSlash = slash
     slash:setPosition(W * 0.545 - 70, H / 2)
     slash:runAction(easedMoveTo(0.38, ax.p(W * 0.545, H / 2)))
     return dim
 end
 
-local function rowRibbon(container, cx, cy, w, h, primary)
-    local c = primary and PERSONA_RED or PERSONA_DARK
-    local ribbon = ax.DrawNode:create()
+-- Adopts the band that swept in from the previous screen as this
+-- overlay's divider, replacing the backdrop's own slash.
+local function adoptSlash(self, layer)
+    local state = self._pendingSlash
+    if not state then return end
+    self._pendingSlash = nil
+    if layer._personaSlash then
+        layer._personaSlash:removeFromParent()
+        layer._personaSlash = nil
+    end
+    state.band:removeFromParent()
+    layer:addChild(state.band, 1)
+    state.band:setPosition(W * 0.545, H / 2)
+    state.band:setOpacity(255)
+    layer._slashState = state
+    layer._personaSlash = state.band
+    self._slashState = state
+end
+
+-- Every bar shares the same dark ribbon, never a red fill.
+-- Tap-confirm states: "off" plain dark, "selected" lighter fill
+-- with white edges (the old primary look), "armed" the same
+-- plus a thick red bottom edge -- one more tap on that bar
+-- enters the mode.
+local function paintRibbon(ribbon, state)
+    local w, h = ribbon._w, ribbon._h
+    ribbon:clear()
+    local fill = state ~= "off" and { 0.17, 0.17, 0.22 }
+        or PERSONA_DARK
     ribbon:drawSolidRect(ax.p(-w / 2, -h / 2), ax.p(w / 2, h / 2),
-        ax.c4f(c[1], c[2], c[3], primary and 1 or 0.92))
+        ax.c4f(fill[1], fill[2], fill[3], 0.94))
+    if state ~= "off" then
+        ribbon:drawSolidRect(ax.p(-w / 2, h / 2 - 2.5),
+            ax.p(w / 2, h / 2), ax.c4f(1, 1, 1, 0.92))
+        if state == "armed" then
+            ribbon:drawSolidRect(ax.p(-w / 2, -h / 2),
+                ax.p(w / 2, -h / 2 + 4.5),
+                ax.c4f(PERSONA_RED[1], PERSONA_RED[2],
+                    PERSONA_RED[3], 1))
+        else
+            ribbon:drawSolidRect(ax.p(-w / 2, -h / 2),
+                ax.p(w / 2, -h / 2 + 2.5),
+                ax.c4f(1, 1, 1, 0.92))
+        end
+    end
+    ribbon._state = state
+end
+
+local function rowRibbon(container, cx, cy, w, h, primary)
+    local ribbon = ax.DrawNode:create()
+    ribbon._w, ribbon._h = w, h
+    paintRibbon(ribbon, primary and "selected" or "off")
     ribbon:setRotation(-2)
     ribbon:setPosition(cx, cy)
     container:addChild(ribbon, 0)
-    if not primary then
-        local accent = ax.DrawNode:create()
-        accent:drawSolidRect(ax.p(-3, -h / 2), ax.p(3, h / 2),
-            ax.c4f(PERSONA_RED[1], PERSONA_RED[2], PERSONA_RED[3], 1))
-        accent:setRotation(14)
-        accent:setPosition(cx - w / 2 + 7, cy)
-        container:addChild(accent, 0)
-    end
+    local accent = ax.DrawNode:create()
+    accent:drawSolidRect(ax.p(-3, -h / 2), ax.p(3, h / 2),
+        ax.c4f(PERSONA_RED[1], PERSONA_RED[2], PERSONA_RED[3], 1))
+    accent:setRotation(14)
+    accent:setPosition(cx - w / 2 + 7, cy)
+    container:addChild(accent, 0)
+    ribbon._primary = primary and true or false
     return ribbon
+end
+
+-- Highlight one mode bar; arm=true also marks it confirm-ready.
+-- Dragging a bar's numbers selects it without arming, so the
+-- next tap still only arms and the tap after that enters.
+local function selectModeRow(layer, row, arm)
+    layer._modeSelectedRow = row
+    layer._modeArmedRow = arm and row or nil
+    for _, r in ipairs(layer._modeTapRows or {}) do
+        r._selected = r == row
+        r._armed = arm and r == row or false
+        paintRibbon(r.panel, r._armed and "armed"
+            or r._selected and "selected" or "off")
+        if r.chevron then
+            r.chevron:setScale(r._armed and 1.45
+                or r._selected and 1.15 or 1)
+        end
+    end
+end
+
+local function registerModeRow(layer, row, primary)
+    layer._modeTapRows = layer._modeTapRows or {}
+    layer._modeTapRows[#layer._modeTapRows + 1] = row
+    row._selected = primary and true or false
+    row._armed = false
+    if primary then layer._modeSelectedRow = row end
+    return row
+end
+
+-- First tap on a bar selects/arms it and refreshes the stage;
+-- a second tap on the same armed bar enters. Tapping another
+-- bar just moves the highlight.
+local function tapModeRow(self, layer, row, onStart, onSelect)
+    if self._modeConfirming then return end
+    if layer._modeArmedRow == row then
+        onStart()
+        return
+    end
+    selectModeRow(layer, row, true)
+    Audio.playEffect(Defines.SELECT_SOUND)
+    if onSelect then onSelect() end
 end
 
 local function rowContainer(layer, delay)
@@ -895,21 +986,27 @@ function StartMenu:_modeConfirm(layer, l, r, fn)
     if self._modeConfirming then return end
     self._modeConfirming = true
     if l and r then self:_buildModeStage(layer, l, r) end
-    local band = ax.DrawNode:create()
-    band:drawSolidRect(ax.p(-14, -H * 0.78), ax.p(14, H * 0.78),
-        ax.c4f(PERSONA_RED[1], PERSONA_RED[2], PERSONA_RED[3], 0.94))
-    band:setRotation(18)
-    band:setPosition(-70, H / 2)
-    self.node:addChild(band, 950)
-    band:runAction(ax.Sequence:create({
-        easedMoveTo(0.17, ax.p(W * 0.55, H / 2)),
-        ax.CallFunc:create(function()
-            self._modeConfirming = false
-            fn()
-        end),
-        easedMoveTo(0.20, ax.p(W + 90, H / 2)),
-        ax.CallFunc:create(function() band:removeFromParent() end),
-    }))
+    -- The divider already standing in this overlay re-seats onto
+    -- the character-select divider (W * 0.53) and crossfades
+    -- into it; no new band sweeps across the screen.
+    local state = layer._slashState
+    local function proceed()
+        self._modeConfirming = false
+        fn()
+        if state then state.fadeOut(0.45) end
+    end
+    if state then
+        state.band:removeFromParent()
+        self.node:addChild(state.band, 950)
+        layer._slashState = nil
+        state.moveTo(W * 0.53, 0.22, proceed)
+    else
+        state = Transitions.slashSettle(self.node, {
+            x = W * 0.53, z = 950, dur = 0.26,
+            onSettled = proceed,
+        })
+        self._slashState = state
+    end
 end
 
 function StartMenu:_sizeSpinner(parent, cx, cy, initial, onChange)
@@ -1098,11 +1195,21 @@ function StartMenu:_vsRow(parent, cy, rowW, initialL, initialR,
     local ribbon = rowRibbon(container, leftEdge + rowW / 2, cy,
         rowW, L.rowH, opts.primary)
     local row = { panel = ribbon, container = container, y = cy }
+    registerModeRow(parent, row, opts.primary)
+    local function tapBar()
+        tapModeRow(self, parent, row, function()
+            onStart(row.left.value(), row.right.value())
+        end, function()
+            if opts.onChange then
+                opts.onChange(row.left.value(),
+                    row.right.value())
+            end
+        end)
+    end
+    row.tapBar = tapBar
 
     row.ribbonHolder = touchHolder(container, leftEdge + rowW / 2,
-        cy, rowW, L.rowH, nil, nil, function()
-            onStart(row.left.value(), row.right.value())
-        end, 1)
+        cy, rowW, L.rowH, nil, nil, tapBar, 1)
     local vsX, gap
     if opts.label then
         if opts.gear then
@@ -1116,11 +1223,14 @@ function StartMenu:_vsRow(parent, cy, rowW, initialL, initialR,
         lab:setTextColor(ax.c4b(255, 255, 255, 255))
         container:addChild(lab, 2)
         row.label = lab
-        vsX, gap = leftEdge + rowW - 96, 44
+        vsX, gap = leftEdge + rowW - 112, 44
     else
-        vsX, gap = leftEdge + 160, 68
+        vsX, gap = leftEdge + rowW / 2, 68
     end
     local function changed()
+        -- Dragging numbers highlights this bar but never arms
+        -- it: entering still takes two taps on the bar.
+        selectModeRow(parent, row, false)
         if opts.onChange then
             opts.onChange(row.left.value(), row.right.value())
         end
@@ -1130,18 +1240,20 @@ function StartMenu:_vsRow(parent, cy, rowW, initialL, initialR,
     row.right = self:_sizeSpinner(container, vsX + gap, cy, initialR,
         changed)
     row.vs = touchHolder(container, vsX, cy, 52, L.rowH, "VS", "popup",
-        function() onStart(row.left.value(), row.right.value()) end)
+        tapBar)
     if row.vs._label then
         row.vs._label:setTextColor(ax.c4b(255, 210, 60, 255))
     end
 
-    local goW = opts.label and 40 or 68
-    row.start = touchHolder(container, leftEdge + rowW - goW / 2 - 2,
-        cy, goW, L.rowH, "GO", "popup",
-        function() onStart(row.left.value(), row.right.value()) end)
-    if row.start._label then
-        row.start._label:setTextColor(ax.c4b(255, 255, 255, 255))
-    end
+    -- No GO label: first tap anywhere on the bar selects/arms
+    -- it (red bottom edge, bigger chevron), second tap enters.
+    -- row.start stays as the bar's right-end touch zone.
+    row.chevron = ModernUI.chevron(container,
+        leftEdge + rowW - 18, cy, 10,
+        opts.primary and { 1, 1, 1, 0.95 } or { 1, 1, 1, 0.55 }, 2)
+    if opts.primary then row.chevron:setScale(1.15) end
+    row.start = touchHolder(container, leftEdge + rowW - 24,
+        cy, 48, L.rowH, nil, nil, tapBar)
     return row
 end
 
@@ -1152,15 +1264,23 @@ function StartMenu:_modeRow(parent, cy, rowW, text, onStart, opts)
     local container = rowContainer(parent, opts.delay)
     local ribbon = rowRibbon(container, leftEdge + rowW / 2, cy,
         rowW, L.rowH, false)
+    local row = { panel = ribbon, container = container, y = cy }
+    registerModeRow(parent, row, false)
+    local function tapBar()
+        tapModeRow(self, parent, row, onStart, opts.onSelect)
+    end
+    row.tapBar = tapBar
     local holder = touchHolder(container, leftEdge + rowW / 2, cy,
-        rowW, L.rowH, text, "mode", onStart)
+        rowW, L.rowH, text, "mode", tapBar)
     if holder._label then
         holder._label:setAnchorPoint(ax.p(0, 0.5))
         holder._label:setPosition(34 + (opts.indent or 0), L.rowH / 2)
         holder._label:setTextColor(ax.c4b(255, 255, 255, 255))
     end
-    return { panel = ribbon, container = container,
-        holder = holder, y = cy }
+    row.holder = holder
+    row.chevron = ModernUI.chevron(container,
+        leftEdge + rowW - 18, cy, 10, { 1, 1, 1, 0.55 }, 2)
+    return row
 end
 
 local function cancelRow(layer, cy, delay, fn)
@@ -1180,11 +1300,20 @@ local function modeLayer(self, titleKey)
     self._modeConfirming = false
     self._closePopup = function() closePopup(self, layer) end
     personaBackdrop(layer)
-    local titleText = TitleText.text(titleKey)
-    local title = TitleText.brushLabel(titleKey, 36)
+    adoptSlash(self, layer)
+    -- Select Mode gets the Storm two-line title ("Select" over
+    -- shifted "Mode", size 30 so both lines clear the top bar);
+    -- Watch Mode keeps its one-line title.
+    local stacked = titleKey == "selectMode"
+    local titleText = stacked and TitleText.stackedText(titleKey)
+        or TitleText.text(titleKey)
+    local title = (stacked
+            and TitleText.stackedTitle(titleKey, 30)
+            or TitleText.brushLabel(titleKey, 36))
         or TitleText.labelText(titleText, "popup")
         or Util.label(titleText, 16, ax.c4b(255, 220, 80, 255))
     title._modeText = titleText
+    layer._modeTitle = title
     title:setAnchorPoint(ax.p(0, 0.5))
     title:setPosition(StartMenu.MODE_LAYOUT.rowX,
         StartMenu.MODE_LAYOUT.titleY)
@@ -1194,12 +1323,14 @@ local function modeLayer(self, titleKey)
     title:runAction(easedMoveTo(0.36,
         ax.p(StartMenu.MODE_LAYOUT.rowX,
             StartMenu.MODE_LAYOUT.titleY)))
+    local underlineW = stacked
+        and ((title._stackedWidth or 100) + 20) or 168
     local underline = ax.DrawNode:create()
-    underline:drawSolidRect(ax.p(0, -2.5), ax.p(168, 2.5),
+    underline:drawSolidRect(ax.p(0, -2.5), ax.p(underlineW, 2.5),
         ax.c4f(PERSONA_RED[1], PERSONA_RED[2], PERSONA_RED[3], 1))
     underline:setRotation(-4)
     underline:setPosition(StartMenu.MODE_LAYOUT.rowX + 2,
-        StartMenu.MODE_LAYOUT.titleY - 24)
+        StartMenu.MODE_LAYOUT.titleY - (stacked and 33 or 24))
     layer:addChild(underline, 3)
     underline:setScaleX(0)
     underline:runAction(ax.Sequence:create({
@@ -1209,7 +1340,20 @@ local function modeLayer(self, titleKey)
     return layer, title
 end
 
-closePopup = function(self, layer)
+-- Closing hands the settled divider to the next overlay when
+-- keepSlash is set, otherwise the same band sweeps back out.
+closePopup = function(self, layer, keepSlash)
+    local state = layer._slashState
+    if state then
+        layer._slashState = nil
+        state.band:removeFromParent()
+        self.node:addChild(state.band, 950)
+        if keepSlash then
+            self._pendingSlash = state
+        else
+            state.release()
+        end
+    end
     Transitions.dismiss(layer)
     if self._popup == layer then self._popup = nil end
 end
@@ -1258,7 +1402,10 @@ function StartMenu:_openModePopup()
                 closePopup(self, layer)
                 self:_openSelect({ kind = "testing" })
             end)
-        end, { delay = 0.06, indent = 0 })
+        end, { delay = 0.06, indent = 0,
+            onSelect = function()
+                self:_buildModeStage(layer, 1, 1)
+            end })
     rows.endless = self:_vsRow(layer, L.endlessY, rowW,
         self._endlessL or 3, self._endlessR or 3, function(l, r)
             self._endlessL, self._endlessR = l, r
@@ -1268,7 +1415,7 @@ function StartMenu:_openModePopup()
             end)
         end, { label = "ENDLESS MODE", gear = true, delay = 0.12,
             onGear = function()
-                closePopup(self, layer)
+                closePopup(self, layer, true)
                 self:_openEndlessOptions(function()
                     self:_openModePopup()
                 end)
@@ -1284,7 +1431,10 @@ function StartMenu:_openModePopup()
                 closePopup(self, layer)
                 self:_openSelect({ kind = "hardcore" })
             end)
-        end, { delay = 0.18, indent = 24 })
+        end, { delay = 0.18, indent = 24,
+            onSelect = function()
+                self:_buildModeStage(layer, 3, 3)
+            end })
     rows.cancel = cancelRow(layer, L.cancelY, 0.24, function()
         Audio.playEffect("asset/Audio/Menu/cancel.ogg")
         closePopup(self, layer)
@@ -1323,7 +1473,7 @@ function StartMenu:_openWatchPopup()
             end)
         end, { label = "ENDLESS MODE", gear = true, delay = 0.06,
             onGear = function()
-                closePopup(self, layer)
+                closePopup(self, layer, true)
                 self:_openEndlessOptions(function()
                     self:_openWatchPopup()
                 end)
@@ -1346,13 +1496,14 @@ function StartMenu:_openEndlessOptions(onBack)
     self._endlessOptions = layer
 
     self._closePopup = function()
-        closePopup(self, layer)
+        closePopup(self, layer, true)
         if self._endlessOptions == layer then
             self._endlessOptions = nil
         end
         if onBack then onBack() end
     end
     personaBackdrop(layer)
+    adoptSlash(self, layer)
 
     local panelW = math.min(620, W - 32)
     local panelH = 236
@@ -1429,7 +1580,7 @@ function StartMenu:_openEndlessOptions(onBack)
     local back = ModernUI.button(layer, W / 2, H - 215, 160, 36,
         "BACK", function()
             Audio.playEffect("asset/Audio/Menu/cancel.ogg")
-            closePopup(self, layer)
+            closePopup(self, layer, true)
             if self._endlessOptions == layer then
                 self._endlessOptions = nil
             end

@@ -592,6 +592,43 @@ function Util.prepareSheets(rels)
     return n or #paths
 end
 
+-- Urgent background decode for one texture file: register it
+-- (header only) and queue it on the decode workers ahead of
+-- ordinary prefetch, marked prepared so its first draw is not
+-- held by the per-frame upload budget. No frame names are
+-- registered, so this is safe to speculate with (picked heroes
+-- before the roster is fixed) where loadSheet would not be.
+-- Returns true when the texture was queued.
+function Util.prefetchTexture(relPath)
+    if type(relPath) ~= "string" then return false end
+    relPath = Paths.normalize(relPath)
+    if not Util.fileExists(relPath) then return false end
+    local tex = texcache():addImage(relPath)
+    if not tex then tex = texcache():addImage(Util.path(relPath)) end
+    if not tex or not tex.id then return false end
+    if __rust and __rust.prefetch_textures then
+        local ok, n = pcall(__rust.prefetch_textures, { tex.id })
+        return ok and (n or 0) > 0
+    end
+    return false
+end
+
+-- Same for a sheet's texture: the plist textureFileName is
+-- always the plist stem in this pack (.pvr.ccz or .png beside
+-- the plist), and the texture cache is keyed by resolved path,
+-- so this queues the exact texture loadSheet will later use.
+function Util.prefetchSheetTexture(relPlist)
+    relPlist = Paths.normalize(relPlist)
+    local stem = relPlist:gsub("%.plist$", "")
+    if stem == relPlist then return Util.prefetchTexture(relPlist) end
+    for _, ext in ipairs({ ".pvr.ccz", ".png", ".pvr" }) do
+        if Util.fileExists(stem .. ext) then
+            return Util.prefetchTexture(stem .. ext)
+        end
+    end
+    return false
+end
+
 local warnedMissingSummons = {}
 
 local function summonFramesInCache(name, kind)
@@ -705,10 +742,18 @@ local function staticFrameList(moduleName)
     return nil
 end
 
-local function loadFolderFrames(folders, moduleName, tag, kind, exclude)
+-- Folder-frame registration as a resumable job: the returned
+-- function registers entries until its millisecond budget is
+-- spent and returns "more" while entries remain, so preload
+-- can slice a folder across frames instead of paying hundreds
+-- of header reads in one. loadFolderFrames below is the
+-- synchronous wrapper for callers that need the frames now.
+local function folderFramesJob(folders, moduleName, tag, kind, exclude)
     if type(folders) == "string" then folders = { folders } end
     local folderKey = table.concat(folders, "|")
-    if folderFramesLoaded[folderKey] then return end
+    if folderFramesLoaded[folderKey] then
+        return function() return nil end
+    end
     local names, seen = {}, {}
     local function want(path)
         if not path then return end
@@ -768,42 +813,113 @@ local function loadFolderFrames(folders, moduleName, tag, kind, exclude)
         end
         return "add"
     end
-    for _, entry in ipairs(names) do
-        local ok, res = pcall(tryEntry, entry)
-        if not ok then
-            failed = failed + 1
-            failNames[#failNames + 1] = entry.frame
-            if not firstError then firstError = tostring(res) end
-        elseif res == "add" then
-            added = added + 1
-        elseif res == "skip" then
-            skipped = skipped + 1
-        else
-            failed = failed + 1
-            failNames[#failNames + 1] = entry.frame
+    local at = 0
+    local finished = false
+    return function(budgetMs)
+        if finished then return nil end
+        if folderFramesLoaded[folderKey] then
+            finished = true
+            return nil
         end
+        local t0 = os.clock and os.clock() or 0
+        local budget = (budgetMs or 0) / 1000
+        while at < #names do
+            at = at + 1
+            local entry = names[at]
+            local ok, res = pcall(tryEntry, entry)
+            if not ok then
+                failed = failed + 1
+                failNames[#failNames + 1] = entry.frame
+                if not firstError then firstError = tostring(res) end
+            elseif res == "add" then
+                added = added + 1
+            elseif res == "skip" then
+                skipped = skipped + 1
+            else
+                failed = failed + 1
+                failNames[#failNames + 1] = entry.frame
+            end
+            -- Check the clock every few entries: header reads
+            -- are sub-ms each, os.clock per entry would cost
+            -- as much as the work it slices.
+            if budget > 0 and at % 8 == 0 and os.clock
+                and os.clock() - t0 >= budget then
+                return "more"
+            end
+        end
+        finished = true
+        print(string.format(
+            "[ReEngine] " .. tag .. ": candidates=%d (static=%d, listed=%d)"
+            .. " added=%d skipped=%d failed=%d",
+            #names, staticCount, listedCount, added, skipped, failed))
+        if failed > 0 then
+            print("[ReEngine] WARNING " .. tag .. ": " .. failed
+                .. " frame(s) could not be loaded, first: "
+                .. table.concat(failNames, ", "))
+        end
+        if firstError then
+            print("[ReEngine] WARNING " .. tag .. ": first load error: "
+                .. firstError)
+        end
+        if added == 0 and skipped == 0 then
+            print("[ReEngine] WARNING " .. tag .. ": ZERO " .. kind .. " frames"
+                .. " registered from " .. folderKey .. " under "
+                .. Util.root() .. " - folder missing or unreadable")
+        end
+        if failed == 0 and #names > 0 then
+            folderFramesLoaded[folderKey] = true
+        end
+        return nil
     end
-    print(string.format(
-        "[ReEngine] " .. tag .. ": candidates=%d (static=%d, listed=%d)"
-        .. " added=%d skipped=%d failed=%d",
-        #names, staticCount, listedCount, added, skipped, failed))
-    if failed > 0 then
-        print("[ReEngine] WARNING " .. tag .. ": " .. failed
-            .. " frame(s) could not be loaded, first: "
-            .. table.concat(failNames, ", "))
+end
+
+local function loadFolderFrames(folders, moduleName, tag, kind, exclude)
+    folderFramesJob(folders, moduleName, tag, kind, exclude)()
+end
+
+-- Chunked folder-frame jobs for the preload queue, keyed the
+-- same as the synchronous loaders so whichever runs first
+-- does the work and the other becomes a no-op.
+function Util.folderFramesJob(name)
+    if name == "select" then
+        local exclude = nil
+        local uiList = staticFrameList("game.UIFrames")
+        if uiList then
+            exclude = {}
+            for _, n in ipairs(uiList) do exclude[n] = true end
+        end
+        return folderFramesJob({
+            Paths.get("HeroHalf"), Paths.get("SelectButton"),
+            Paths.get("SelectLayer"), Paths.get("Background"),
+        }, "game.SelectFrames", "loadSelectFrames", "select", exclude)
+    elseif name == "ui" then
+        return folderFramesJob({
+            Paths.get("HeroHead"), Paths.get("InBattle"),
+            Paths.get("Background"),
+        }, "game.UIFrames", "loadUIFrames", "ui", nil)
+    elseif name == "menu" then
+        return folderFramesJob({
+            Paths.get("MainMenu"), Paths.get("Background"),
+            Paths.get("Logo"), Paths.get("GameMode"),
+        }, "game.MenuFrames", "loadMenuFrames", "menu", nil)
+    elseif name == "ougis2" then
+        return folderFramesJob(Paths.get("Ougis"),
+            "game.Ougis2Frames", "loadOugis2Frames", "ougis", nil)
+    elseif name == "record" then
+        return folderFramesJob({
+            Paths.get("Record"), Paths.get("SelectLayer"),
+            Paths.get("Background"),
+        }, "game.RecordFrames", "loadRecordFrames", "record", nil)
+    elseif name == "report" then
+        return folderFramesJob(Paths.get("Report"),
+            "game.ReportFrames", "loadReportFrames", "report", nil)
+    elseif name == "result" then
+        return folderFramesJob({
+            Paths.get("Report"), Paths.get("Logo"),
+            Paths.get("MainMenu"), Paths.get("Background"),
+        }, "game.ResultFrames", "loadResultFrames", "result", nil)
     end
-    if firstError then
-        print("[ReEngine] WARNING " .. tag .. ": first load error: "
-            .. firstError)
-    end
-    if added == 0 and skipped == 0 then
-        print("[ReEngine] WARNING " .. tag .. ": ZERO " .. kind .. " frames"
-            .. " registered from " .. folderKey .. " under "
-            .. Util.root() .. " - folder missing or unreadable")
-    end
-    if failed == 0 and #names > 0 then
-        folderFramesLoaded[folderKey] = true
-    end
+    return function() return nil end
 end
 
 function Util.loadSelectFrames()
@@ -856,47 +972,105 @@ function Util.loadResultFrames()
     }, "game.ResultFrames", "loadResultFrames", "result", nil)
 end
 
+-- Boot preload set, as preload-queue steps with the category
+-- text the logo screen shows. Everything a battle needs that
+-- does not depend on the roster is here - standing UI/effect/
+-- HP-bar/flog sheets, folder frames, effect audio - so battle
+-- entry later only pays for the roster itself. Keys match the
+-- battle-entry steps, so work done here is never repeated.
 local function preloadSteps()
     local steps = {
-        { "paths", function()
-
+        { key = "paths", name = "paths",
+            cat = "Loading UI asset", est = 2, fn = function()
             local vok, verr = pcall(Paths.verify)
             if not vok then
                 print("[ReEngine] WARNING paths: verify raised: " .. tostring(verr))
             end
         end },
     }
-    for _, sheet in ipairs({ "asset/UI/Plist/NamePlate.plist", "asset/UI/Plist/Ougis.plist", "asset/UI/Plist/Map.plist", "asset/UI/Plist/Gears.plist" }) do
-        local s = sheet
-        steps[#steps + 1] = { "sheet:" .. s, function()
-            pcall(Util.loadSheet, s)
-        end }
+    local function sheet(rel, cat, phase)
+        steps[#steps + 1] = {
+            key = "sheet:" .. rel, name = "sheet " .. rel,
+            cat = cat, heavy = true, est = 4, phase = phase,
+            fn = function()
+                Util.loadSheet(rel)
+                Util.prefetchSheetTexture(rel)
+            end,
+        }
     end
-    for _, entry in ipairs({
-        { "loadRecordFrames", Util.loadRecordFrames },
-        { "loadReportFrames", Util.loadReportFrames },
-        { "loadOugis2Frames", Util.loadOugis2Frames },
-        { "loadSelectFrames", Util.loadSelectFrames },
-        { "loadUIFrames", Util.loadUIFrames },
-        { "loadMenuFrames", Util.loadMenuFrames },
-        { "loadResultFrames", Util.loadResultFrames },
+    for _, rel in ipairs({
+        "asset/UI/Plist/NamePlate.plist",
+        "asset/UI/Plist/Ougis.plist",
+        "asset/UI/Plist/Map.plist",
+        "asset/UI/Plist/Gears.plist",
+        "asset/Hero/hpBar/hpBar.plist",
+        "asset/Hero/hpBar/flogBar.plist",
     }) do
-        local name, fn = entry[1], entry[2]
-        steps[#steps + 1] = { name, function()
-            local ok, err = pcall(fn)
-            if not ok then
-                print("[ReEngine] WARNING " .. name .. " raised: " .. tostring(err))
-            end
-        end }
+        sheet(rel, "Loading UI asset")
     end
+    for _, rel in ipairs({
+        "asset/Effect/SkillEffect.plist",
+        "asset/Effect/DamageEffect.plist",
+        "asset/Effect/Shadows.plist",
+    }) do
+        sheet(rel, "Loading effect asset", "logo")
+    end
+    for _, rel in ipairs({
+        "asset/Hero/Flog/KotetsuFlog.plist",
+        "asset/Hero/Flog/IzumoFlog.plist",
+        "asset/Hero/Flog/KakashiFlog.plist",
+    }) do
+        sheet(rel, "Loading character asset", "logo")
+    end
+    for _, name in ipairs({
+        "record", "report", "ougis2", "select",
+        "ui", "menu", "result",
+    }) do
+        local jobName = name
+        local job = nil
+        steps[#steps + 1] = {
+            key = "frames:" .. jobName,
+            name = jobName .. " frames",
+            cat = "Loading UI asset", est = 3,
+            -- Folder order decides which folder wins a shared
+            -- frame name (first registration wins), so the
+            -- boot order is load-bearing: record/report/
+            -- ougis2/select behind the cards, ui/menu/result
+            -- at the logo, exactly as the old sliced preload.
+            phase = (jobName == "ui" or jobName == "menu"
+                or jobName == "result") and "logo" or nil,
+            fn = function()
+                job = job or Util.folderFramesJob(jobName)
+                return job(3)
+            end,
+        }
+    end
+    steps[#steps + 1] = {
+        key = "effect voices", name = "effect voices",
+        cat = "Loading audio asset", est = 2,
+        fn = function()
+            local KTools = require "game.KTools"
+            KTools.prepareFileOGG("Effect")
+            KTools.prepareFileOGG("Ougis")
+            KTools.prepareFileOGG("Menu")
+            KTools.prepareFileOGG("Intro")
+        end,
+    }
     return steps
+end
+
+function Util.bootPreloadSteps()
+    return preloadSteps()
 end
 
 function Util.preloadBoot()
     for _, step in ipairs(preloadSteps()) do
-        local ok, err = pcall(step[2])
+        local ok, res = pcall(step.fn)
+        while ok and res == "more" do
+            ok, res = pcall(step.fn)
+        end
         if not ok then
-            print("[ReEngine] WARNING preload step " .. step[1] .. " raised: " .. tostring(err))
+            print("[ReEngine] WARNING preload step " .. step.name .. " raised: " .. tostring(res))
         end
     end
     print("[ReEngine] boot preload: folder frames + standing sheets registered at the logo phase")
@@ -909,11 +1083,14 @@ function Util.preloadBootSliced(node, onStep, onDone)
         local idx, st = i, step
         actions[#actions + 1] = ax.DelayTime:create(0.016)
         actions[#actions + 1] = ax.CallFunc:create(function()
-            local ok, err = pcall(st[2])
-            if not ok then
-                print("[ReEngine] WARNING preload step " .. st[1] .. " raised: " .. tostring(err))
+            local ok, res = pcall(st.fn)
+            while ok and res == "more" do
+                ok, res = pcall(st.fn)
             end
-            if onStep then pcall(onStep, idx, #steps, st[1]) end
+            if not ok then
+                print("[ReEngine] WARNING preload step " .. st.name .. " raised: " .. tostring(res))
+            end
+            if onStep then pcall(onStep, idx, #steps, st.name) end
         end)
     end
     actions[#actions + 1] = ax.CallFunc:create(function()

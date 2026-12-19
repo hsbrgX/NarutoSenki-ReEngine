@@ -716,6 +716,19 @@ function GameLayer:onEnterSurrender()
     end
 end
 
+-- Pause "Back To Menu" during a running battle counts as a
+-- defeat: the result screen shows DEFEAT instead of a clean
+-- exit, even a few seconds in. Deliberately not _isSurrender,
+-- whose long-battle kill comparison could flip it to victory.
+-- Other pause exits (char/map/game-mode) stay clean.
+function GameLayer:onBackToMenuDefeat()
+    if self._gameOverFired then return false end
+    self._backToMenuDefeat = true
+    print("[ReEngine] pause back to menu during battle: defeat result")
+    self:onGameOver(false)
+    return true
+end
+
 function GameLayer:_testingMugenClamp()
     local gy = self.testingGroundY or 112
     for _, u in ipairs(self._allUnits or {}) do
@@ -993,6 +1006,9 @@ function GameLayer:attackButtonClick(attackType)
         self.currentPlayer:attack(attackType)
     end
 
+    -- Skill04/05 vibration is always active (no settings
+    -- toggle since Build113); the runtime queues the buzz
+    -- unconditionally, this trigger is the only gate.
     if (attackType == AB.OUGIS1 or attackType == AB.OUGIS2)
         and ReEngineVibrate then
         ReEngineVibrate(70)

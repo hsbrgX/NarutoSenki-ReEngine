@@ -4,6 +4,8 @@ local KTools = require "game.KTools"
 local Util = require "game.util"
 local Paths = require "game.Paths"
 local Transitions = require "game.Transitions"
+local Preload = require "game.Preload"
+local MenuText = require "game.MenuText"
 
 local W, H = Defines.W, Defines.H
 
@@ -34,6 +36,28 @@ function GameScene.createScene()
         __rust.set_at_main_menu(false)
     end
 
+    -- Preload starts with the developer cards, not after the
+    -- logo: the boot set (standing sheets, folder frames,
+    -- audio) is worked off at idle budget behind the cards,
+    -- then at logo budget with progress shown bottom-right.
+    -- The generic battle set queues behind it for menu idle.
+    Preload.start()
+    Preload.setMode("idle")
+    -- Menu-critical steps run behind the developer cards;
+    -- battle-standing steps wait for the logo, where their
+    -- progress is the loading text the player sees.
+    local logoSteps = {}
+    for _, step in ipairs(Util.bootPreloadSteps()) do
+        step.prio = 3
+        step.tag = "boot"
+        if step.phase == "logo" then
+            logoSteps[#logoSteps + 1] = step
+        else
+            Preload.enqueue(step)
+        end
+    end
+    Preload.enqueueGeneric()
+
     pcall(function()
         if not (__rust and __rust.prefetch_textures) then return end
         local MenuText = require "game.MenuText"
@@ -60,6 +84,10 @@ function GameScene.createScene()
     local started = false
     local logoNode = nil
     local spinnerNode = nil
+    local loadingLabel = nil
+    local loadingPill = nil
+    local logoShown = false
+    local bootDone = false
     local function toMenu()
         KTools.initDB()
         local StartMenu = require "game.StartMenu"
@@ -90,17 +118,22 @@ function GameScene.createScene()
     local function onFinish()
         if started then return end
         started = true
+        Preload.setMode("idle")
+        print("[ReEngine] boot preload: folder frames + standing sheets registered at the logo phase")
 
-        if spinnerNode then
-            local sp = spinnerNode
-            spinnerNode = nil
-            sp:runAction(ax.Sequence:create({
-                ax.FadeOut:create(0.22),
-                ax.CallFunc:create(function()
-                    sp:removeFromParent()
-                end),
-            }))
+        for _, node in ipairs({ spinnerNode, loadingLabel,
+            loadingPill }) do
+            if node then
+                local n = node
+                n:runAction(ax.Sequence:create({
+                    ax.FadeOut:create(0.22),
+                    ax.CallFunc:create(function()
+                        n:removeFromParent()
+                    end),
+                }))
+            end
         end
+        spinnerNode, loadingLabel, loadingPill = nil, nil, nil
         if not logoNode then
             toMenu()
             return
@@ -113,11 +146,33 @@ function GameScene.createScene()
             logoNode:setOpacity(math.floor(alpha * (1 - e) + 0.5))
         end, { ease = Transitions.easeInOut, onDone = toMenu })
     end
+    local function tryFinish()
+        if logoShown and bootDone then onFinish() end
+    end
+
+    -- Bottom-right loading indicator on the logo screen:
+    -- spinning ring with the asset category being preloaded
+    -- and overall percent, right-aligned beside it.
+    local function loadingText()
+        local done, total, cat = Preload.progress("boot")
+        local pct = total > 0
+            and math.floor(100 * done / total + 0.5) or 100
+        if pct > 100 then pct = 100 end
+        return string.format("%s %d%%",
+            cat or "Loading UI asset", pct)
+    end
 
     local function onLogo()
         local logo = spr("logo.png")
         if not logo then
-            onFinish()
+            for _, step in ipairs(logoSteps) do
+                Preload.enqueue(step)
+            end
+            logoShown = true
+            Preload.whenDone("boot", function()
+                bootDone = true
+                tryFinish()
+            end)
             return
         end
         local s = logo:getContentSize()
@@ -126,43 +181,88 @@ function GameScene.createScene()
         logoNode = logo
 
         logo:setOpacity(0)
+        Preload.setMode("logo")
+        for _, step in ipairs(logoSteps) do
+            Preload.enqueue(step)
+        end
 
         do
+            local cy = 28
+            local cx = W - 28
+            local pill = ax.DrawNode:create()
+            pill:drawSolidRect(ax.p(W - 262, cy - 17),
+                ax.p(W - 6, cy + 17),
+                ax.c4f(0.05, 0.05, 0.09, 0.62))
+            pill:setOpacity(0)
+            layer:addChild(pill, 3)
+            loadingPill = pill
             local sp = nil
             local okSp, node = pcall(Util.imageSprite,
                 "asset/UI/Panel/spinner.png")
             if okSp and node then
                 local sz = node:getContentSize()
-                if sz.width > 0 then node:setScale(32 / sz.width) end
+                if sz.width > 0 then node:setScale(30 / sz.width) end
                 sp = node
             else
                 local ring = ax.DrawNode:create()
                 for i = 0, 7 do
                     local a = i / 8 * 2 * math.pi
-                    ring:drawDot(ax.p(math.cos(a) * 13,
-                        math.sin(a) * 13), 2.2,
+                    ring:drawDot(ax.p(math.cos(a) * 12,
+                        math.sin(a) * 12), 2.2,
                         ax.c4f(0.91, 0.75, 0.38, 0.15 + 0.85 * i / 7))
                 end
                 sp = ring
             end
-            sp:setPosition(W / 2, 40)
+            sp:setPosition(cx, cy)
             sp:setOpacity(0)
-            layer:addChild(sp)
+            layer:addChild(sp, 4)
             spinnerNode = sp
             GameScene.lastSpinner = sp
             sp:runAction(ax.RepeatForever:create(
                 ax.RotateBy:create(0.9, 360)))
-            sp:runAction(ax.Sequence:create({
-                ax.DelayTime:create(0.45),
-                ax.FadeIn:create(0.45),
-            }))
+            local text = loadingText()
+            GameScene.lastLoadingText = text
+            local lab = MenuText.ttfLabel(text, 12,
+                MenuText.resolveTipFont())
+            if lab then
+                lab:setAnchorPoint(ax.p(1, 0.5))
+                lab:setPosition(cx - 24, cy)
+                lab:setTextColor(ax.c4b(240, 240, 240, 255))
+                lab:setOpacity(0)
+                layer:addChild(lab, 4)
+                loadingLabel = lab
+                GameScene.lastLoadingLabel = lab
+            end
+            for _, n in ipairs({ pill, sp, lab }) do
+                if n then
+                    n:runAction(ax.Sequence:create({
+                        ax.DelayTime:create(0.45),
+                        ax.FadeIn:create(0.45),
+                    }))
+                end
+            end
+            layer:scheduleUpdateWithPriorityLua(function()
+                if started then return end
+                local done, total = Preload.progress("boot")
+                if total > 0 and done >= total then
+                    bootDone = true
+                    tryFinish()
+                end
+                local textNow = loadingText()
+                if textNow ~= GameScene.lastLoadingText then
+                    GameScene.lastLoadingText = textNow
+                    if loadingLabel and loadingLabel.setString then
+                        loadingLabel:setString(textNow)
+                    end
+                end
+            end, 0)
         end
         logo:runAction(ax.Sequence:create({
 
             ax.FadeIn:create(0.9),
             ax.CallFunc:create(function()
-
-                Util.preloadBootSliced(layer, nil, onFinish)
+                logoShown = true
+                tryFinish()
             end),
         }))
     end

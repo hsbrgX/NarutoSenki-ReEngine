@@ -2,6 +2,7 @@
 local Util = require "game.util"
 local ModernUI = require "game.ModernUI"
 local Paths = require "game.Paths"
+local Transitions = require "game.Transitions"
 
 local MapThumbs = {}
 
@@ -9,6 +10,41 @@ MapThumbs.PREVIEW = { w = 688, h = 168, r = 0 }
 MapThumbs.THUMB = { w = 60, h = 33, r = 4 }
 
 local warned = {}
+
+-- Entrance choreography: thumbs built in one burst stagger in;
+-- the big preview settles in on entry and after an idle gap, so
+-- rapid selection changes and the roulette stay calm.
+local burstAt, burstIndex = -10, 0
+local previewAt = -10
+
+local function entrance(node, kind)
+    local now = os.clock and os.clock() or 0
+    local delay, dx, dy
+    if kind == "preview" then
+        if now - previewAt < 1.0 then
+            previewAt = now
+            return
+        end
+        previewAt = now
+        delay, dx, dy = 0.05, 22, 0
+    else
+        if now - burstAt > 0.25 then burstIndex = 0 end
+        burstAt = now
+        delay = math.min(burstIndex * 0.035, 0.28)
+        burstIndex = burstIndex + 1
+        dx, dy = 0, -10
+    end
+    node._mapEntranceDelay = delay
+    Transitions.tween(node, Transitions.DUR.stagger, function(e)
+        Transitions.cascade(node)
+        node:setOpacity(math.floor(255 * e + 0.5))
+        node:setPosition(dx * (1 - e), dy * (1 - e))
+    end, { delay = delay, ease = Transitions.easeOutQuart,
+        onDone = function()
+            node:setOpacity(255)
+            node:setPosition(0, 0)
+        end })
+end
 
 local function ask(entry, maps)
 
@@ -137,6 +173,7 @@ function MapThumbs.picture(entry, maps, kind)
         end
     end
     poll()
+    entrance(node, kind)
     return node
 end
 

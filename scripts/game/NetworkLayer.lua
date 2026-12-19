@@ -28,9 +28,14 @@ NetworkLayer.__index = NetworkLayer
 NetworkLayer.SELECT_LIST = SELECT_LIST
 NetworkLayer.HERO_LIST = HERO_LIST
 
+-- pitchY 68 > cardH 65: rows keep a 3px breathing gap instead
+-- of overlapping (62 made each row bite 3px into the next, and
+-- the 1P cursor made it obvious). topRowY drops to 172 so the
+-- taller grid still clears the subtitle above and the team
+-- ribbons below (bottom row ends at y=36, ribbons top at 28).
 NetworkLayer.SELECT_LAYOUT = {
-    gridX = 24, pitchX = 31, pitchY = 62,
-    cardW = 35, cardH = 65, topRowY = 178, rowSlant = 6,
+    gridX = 24, pitchX = 31, pitchY = 68,
+    cardW = 35, cardH = 65, topRowY = 172, rowSlant = 6,
     stageXFromRight = 172, avatarBottom = 0, nameY = 26,
     ribbonY = 16, ribbonH = 24,
 }
@@ -100,19 +105,12 @@ local function personaBackdrop(node)
     local dim = ax.LayerColor:create(ax.c4b(8, 4, 10, 168))
     dim:setContentSize(ax.size(W, H))
     node:addChild(dim, -4)
-    local dots = ax.DrawNode:create()
-    for gy = 0, 8 do
-        for gx = 0, 12 do
-            if (gx + gy) % 2 == 0 then
-                local x = W * 0.56 + gx * 17
-                local y = 12 + gy * 17
-                dots:drawSolidRect(ax.p(x, y), ax.p(x + 2.2, y + 2.2),
-                    ax.c4f(PERSONA_RED[1], PERSONA_RED[2],
-                        PERSONA_RED[3], 0.30))
-            end
-        end
-    end
-    node:addChild(dots, -3)
+    -- One running-dots layer only, parented straight to the
+    -- screen exactly like the settings stage (StartMenu
+    -- personaBackdrop). The old static grid here plus the
+    -- SelectText stage dots stacked into a double, still grid.
+    node._personaDots = Transitions.runningDots(node,
+        { slashX = W * 0.53, z = -3 })
     local slash = ax.DrawNode:create()
     slash:drawSolidRect(ax.p(-13, -H * 0.78), ax.p(13, H * 0.78),
         ax.c4f(PERSONA_RED[1], PERSONA_RED[2], PERSONA_RED[3], 1))
@@ -256,21 +254,24 @@ function NetworkLayer:_init()
     self._personaSlash = personaBackdrop(node)
 
     self._selectTitleText = selectTitleText(self.mode)
-    local title = brushText("SELECT CHARACTER", 30)
+    -- Storm two-line title ("Select" over shifted "Character");
+    -- size 26 keeps both lines clear of the subtitle and grid.
+    local title = TitleText.stackedTitle("selectCharacter", 26)
+        or brushText(TitleText.stackedText("selectCharacter"), 26)
         or TitleText.labelText(self._selectTitleText)
         or Util.sprite("hcmode_title.png")
     if title then
         title:setAnchorPoint(ax.p(0, 0.5))
-        title:setPosition(-30, H - 34)
+        title:setPosition(-30, H - 30)
         node:addChild(title, 3)
-        title:runAction(easedMoveTo(0.36, ax.p(24, H - 34)))
+        title:runAction(easedMoveTo(0.36, ax.p(24, H - 30)))
         self._selectTitle = title
     end
     local underline = ax.DrawNode:create()
     underline:drawSolidRect(ax.p(0, -2.5), ax.p(150, 2.5),
         ax.c4f(PERSONA_RED[1], PERSONA_RED[2], PERSONA_RED[3], 1))
     underline:setRotation(-4)
-    underline:setPosition(26, H - 56)
+    underline:setPosition(26, H - 59)
     node:addChild(underline, 3)
     underline:setScaleX(0)
     underline:runAction(ax.Sequence:create({
@@ -845,17 +846,8 @@ function NetworkLayer:_refreshTeamRibbons()
 end
 
 function NetworkLayer:_confirmSlash()
-    local band = ax.DrawNode:create()
-    band:drawSolidRect(ax.p(-12, -H * 0.78), ax.p(12, H * 0.78),
-        ax.c4f(PERSONA_RED[1], PERSONA_RED[2], PERSONA_RED[3], 0.85))
-    band:setRotation(18)
-    band:setPosition(-60, H / 2)
-    self.node:addChild(band, 900)
-    band:runAction(ax.Sequence:create({
-        easedMoveTo(0.30, ax.p(W + 80, H / 2)),
-        ax.CallFunc:create(function() band:removeFromParent() end),
-    }))
-    self._confirmBand = band
+    -- No travelling red line on character confirm.
+    Transitions.confirmPulse(self.node)
 end
 
 function NetworkLayer:_tip(text)
@@ -1371,7 +1363,10 @@ function NetworkLayer:_showMapSelect(onChosen, onBack, instant)
     overlay:addChild(previewNode, 2)
     self._mapPreview = previewNode
 
-    local title = TitleText.brushLabel("selectStage", 36)
+    -- Storm two-line title ("Select" over shifted "Stage"),
+    -- normalised in TitleText so a one-line titles.txt entry
+    -- on the device still stacks.
+    local title = TitleText.stackedTitle("selectStage", 36)
     local titleNodes = {}
 
     local function seatTitle(node, dx, dy)
@@ -1383,10 +1378,11 @@ function NetworkLayer:_showMapSelect(onChosen, onBack, instant)
         node:setPosition(18 + dx, H - 6 - rise + dy)
     end
     if title then
-        for _, d in ipairs({ { -1.3, 0 }, { 1.3, 0 }, { 0, 1.3 },
-                { 0, -1.3 }, { 1.6, -1.8 } }) do
-            local shadow = TitleText.brushLabel("selectStage", 36,
-                { 10, 12, 24, 220 })
+        -- Stacked Storm-style title: dark copy, then red copy.
+        for _, d in ipairs({ { 5, -5, { 10, 12, 24, 235 } },
+                { 2.5, -2.5, { 210, 18, 38, 235 } } }) do
+            local shadow = TitleText.stackedTitle("selectStage", 36,
+                d[3])
             if shadow then
                 seatTitle(shadow, d[1], d[2])
                 overlay:addChild(shadow, 5)
@@ -1397,7 +1393,7 @@ function NetworkLayer:_showMapSelect(onChosen, onBack, instant)
         overlay:addChild(title, 6)
         titleNodes[#titleNodes + 1] = title
     else
-        title = Util.bmLabel(TitleText.text("selectStage")
+        title = Util.bmLabel(TitleText.stackedText("selectStage")
             :gsub("%s+", " "), "asset/Font/1.fnt", 0.55)
         if title then
             seatTitle(title, 0, -2)
@@ -1734,6 +1730,15 @@ function NetworkLayer:_showMapSelect(onChosen, onBack, instant)
 
     if not instant then
         Transitions.fadeIn(overlay, Transitions.DUR.overlayIn)
+        local pieces = {}
+        for _, n in ipairs(titleNodes) do pieces[#pieces + 1] = n end
+        pieces[#pieces + 1] = rule
+        pieces[#pieces + 1] = ribbon
+        if self._mapConfirmBtn then
+            pieces[#pieces + 1] = self._mapConfirmBtn end
+        if self._mapBackBtn then
+            pieces[#pieces + 1] = self._mapBackBtn end
+        Transitions.staggerIn(pieces)
     end
 end
 

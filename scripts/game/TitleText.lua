@@ -34,10 +34,11 @@ local DEFAULTS = {
     loading = "JOIN THE BATTLE",
     statistics = "STATISTICS",
     confirm = "Do you confirm?",
-    selectMode = "SELECT MODE",
+    selectMode = "Select\n  Mode",
     selectMap = "SELECT MAP",
 
     selectStage = "Select\n  Stage",
+    selectCharacter = "Select\n  Character",
     watchTeamSize = "WATCH MODE - TEAM SIZE",
 
     ["mode.vs1"] = "1 VS 1",
@@ -278,14 +279,17 @@ function TitleText.selectTitle(mode)
     return TitleText.text("training")
 end
 
-function TitleText.brushLabel(key, size, color)
-    local font = nil
+local function brushFont()
     for _, path in ipairs({ Paths.get("Font", "LeviBrush.ttf"),
             TitleText.resolveFont() }) do
-        if path and Util.fileExists(path) then font = path break end
+        if path and Util.fileExists(path) then return path end
     end
+    return nil
+end
+
+local function brushLabelText(text, size, color)
+    local font = brushFont()
     if not font then return nil end
-    local text = TitleText.text(key)
     local label = tryTtf(text, font, size or 30)
     if not label and Util.path(font) ~= font then
         label = tryTtf(text, Util.path(font), size or 30)
@@ -294,8 +298,80 @@ function TitleText.brushLabel(key, size, color)
     toSDF(label)
     local c = color or { 255, 255, 255, 255 }
     label:setTextColor(ax.c4b(c[1], c[2], c[3], c[4] or 255))
-    label._titleKey = key
     return label
+end
+
+function TitleText.brushLabel(key, size, color)
+    local label = brushLabelText(TitleText.text(key), size, color)
+    if label then label._titleKey = key end
+    return label
+end
+
+-- Storm-style two-line select title: first word on top, the rest
+-- below and shifted right ("Select" / "  Mode"). Normalised here
+-- so an older one-line titles.txt entry ("SELECT MODE",
+-- "Select Stage") still stacks instead of running on one line.
+function TitleText.stackedText(key)
+    local raw = TitleText.text(key):gsub("%s+", " ")
+    raw = trim(raw)
+    local first, rest = raw:match("^(%S+)%s+(.+)$")
+    if not first then return raw end
+    local function titleCase(word)
+        if word == word:upper() and word ~= word:lower() then
+            return word:sub(1, 1):upper() .. word:sub(2):lower()
+        end
+        return word
+    end
+    local lines = {}
+    for word in (first .. " " .. rest):gmatch("%S+") do
+        lines[#lines + 1] = titleCase(word)
+    end
+    first = lines[1]
+    table.remove(lines, 1)
+    return first .. "\n  " .. table.concat(lines, " ")
+end
+
+-- Two brush labels in one container so the line pitch and the
+-- second line's shift are exact, whatever the font's own line
+-- height is. Origin is bottom-left like a label's; callers seat
+-- it with the same anchor/position calls as a single label.
+function TitleText.stackedTitle(key, size, color)
+    size = size or 30
+    local text = TitleText.stackedText(key)
+    local line1, line2 = text:match("^([^\n]+)\n(.+)$")
+    if not line1 then
+        local label = brushLabelText(text, size, color)
+        if label then label._titleKey = key end
+        return label
+    end
+    local top = brushLabelText(line1, size, color)
+    local bottom = brushLabelText(trim(line2), size, color)
+    if not top or not bottom then return nil end
+    local pitch = size * 0.92
+    local indent = size * 0.45
+    local height = pitch + size
+    local function lineWidth(label)
+        local ok, s = pcall(function()
+            return label:getContentSize()
+        end)
+        return (ok and s and s.width) or 0
+    end
+    local width = math.max(lineWidth(top),
+        indent + lineWidth(bottom))
+    local node = ax.Node:create()
+    node:setContentSize(ax.size(width, height))
+    top:setAnchorPoint(ax.p(0, 1))
+    top:setPosition(0, height)
+    node:addChild(top, 1)
+    bottom:setAnchorPoint(ax.p(0, 1))
+    bottom:setPosition(indent, height - pitch)
+    node:addChild(bottom, 1)
+    node._titleKey = key
+    node._stackedText = text
+    node._stackedLines = { top, bottom }
+    node._stackedWidth = width
+    node._stackedHeight = height
+    return node
 end
 
 return TitleText

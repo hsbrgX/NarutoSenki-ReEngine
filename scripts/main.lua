@@ -6,7 +6,7 @@ local function main()
     if re_marker then re_marker("Lua main: boot") end
     print("Naruto Senki ReEngine - Lua layer starting")
 
-    print("[ReEngine] scripts build 112")
+    print("[ReEngine] scripts build 115")
 
     local migOk, migErr = pcall(function()
         require("game.AssetMigrate").run()

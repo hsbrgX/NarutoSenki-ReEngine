@@ -184,4 +184,47 @@ function ModernUI.button(parent, cx, cy, w, h, text, fn, opts)
     return holder
 end
 
+-- Stacked display text: shadow copies offset diagonally behind
+-- the main label, Storm-style. Layers are back-to-front tables
+-- { node, dx, dy }; the holder is sized to the main (last) layer.
+function ModernUI.stacked(layers, w, h)
+    local holder = ax.Node:create()
+    holder:setContentSize(ax.size(w, h))
+    holder._stackedLayers = {}
+    for i, layer in ipairs(layers or {}) do
+        local node = layer.node
+        if node then
+            node:setAnchorPoint(ax.p(0.5, 0.5))
+            node:setPosition(w / 2 + (layer.dx or 0),
+                h / 2 + (layer.dy or 0))
+            holder:addChild(node, i)
+            holder._stackedLayers[#holder._stackedLayers + 1] = {
+                node = node, dx = layer.dx or 0, dy = layer.dy or 0,
+                x = w / 2 + (layer.dx or 0),
+                y = h / 2 + (layer.dy or 0),
+            }
+        end
+    end
+    return holder
+end
+
+-- Small press affordance chevron for full-width bars.
+function ModernUI.chevron(parent, cx, cy, size, color, z)
+    size = size or 9
+    local c = color or { 1, 1, 1, 0.85 }
+    local node = ax.DrawNode:create()
+    for _, rot in ipairs({ 42, -42 }) do
+        local bar = ax.DrawNode:create()
+        bar:drawSolidRect(ax.p(-size / 2, -1.4),
+            ax.p(size / 2, 1.4), ax.c4f(c[1], c[2], c[3], c[4] or 1))
+        bar:setRotation(rot)
+        bar:setPosition(rot > 0 and -size * 0.18 or -size * 0.18,
+            rot > 0 and size * 0.32 or -size * 0.32)
+        node:addChild(bar, 0)
+    end
+    node:setPosition(cx, cy)
+    if parent then parent:addChild(node, z or 2) end
+    return node
+end
+
 return ModernUI

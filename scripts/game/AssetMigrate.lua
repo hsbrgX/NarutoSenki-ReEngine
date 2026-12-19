@@ -418,7 +418,10 @@ function AssetMigrate.run()
     "tip.setting=Adjust filter, volume, vibration and buttons")
   appendKey("asset/UI/MainMenu/menu.txt", "bg.setting=",
     "bg.setting=asset/UI/Background/settings.png")
-  appendKey("asset/UI/titles.txt", "selectStage=", "selectStage=Select Stage")
+  appendKey("asset/UI/titles.txt", "selectStage=",
+    "selectStage=Select\\n  Stage")
+  appendKey("asset/UI/titles.txt", "selectCharacter=",
+    "selectCharacter=Select\\n  Character")
   appendKey("asset/Maps/names.txt", "6 =", "6 = Map 6")
   if not exists(R .. "/asset/Maps/names.txt") then
     warn("asset/Maps/names.txt tidak ada, nama map memakai bawaan")

@@ -30,6 +30,9 @@ Transitions.DUR = {
     barsOut = 0.30,
     cloudCover = 0.55,
     cloudReveal = 0.85,
+    slashSettle = 0.34,
+    slashRelease = 0.28,
+    stagger = 0.38,
 }
 
 local function clamp01(v)
@@ -43,6 +46,12 @@ function Transitions.easeIn(p) return p * p end
 function Transitions.easeInOut(p) return p * p * (3 - 2 * p) end
 
 function Transitions.easeOutQuart(p) return 1 - (1 - p) ^ 4 end
+
+function Transitions.easeOutBack(p, s)
+    s = s or 1.2
+    local q = p - 1
+    return 1 + (s + 1) * q * q * q + s * q * q
+end
 
 function Transitions.cascade(node)
     if not node then return end
@@ -498,6 +507,176 @@ function Transitions.cloudReveal(parent, dur, opts)
             end })
     state.tween = tween
     return state
+end
+
+-- Persona slash divider shared by the overlay screens. The band
+-- that sweeps in settles and stays as the overlay border itself;
+-- it is never swept through and then redrawn by the next screen.
+Transitions.SLASH = {
+    angle = 18, thick = 26,
+    color = { 0.91, 0.02, 0.10 },
+}
+
+function Transitions.slashBand(parent, x, opts)
+    opts = opts or {}
+    local S = Transitions.SLASH
+    local thick = opts.thick or S.thick
+    local c = opts.color or S.color
+    local band = ax.DrawNode:create()
+    band:drawSolidRect(ax.p(-thick / 2, -H * 0.78),
+        ax.p(thick / 2, H * 0.78),
+        ax.c4f(c[1], c[2], c[3], opts.alpha or 1))
+    band:setRotation(opts.angle or S.angle)
+    band:setPosition(x, H / 2)
+    if parent then parent:addChild(band, opts.z or 1) end
+    band._slashDivider = true
+    return band
+end
+
+-- Sweeps a slash in from the left and settles it at opts.x, where
+-- it remains as the border. The returned state owns the band:
+-- moveTo re-seats the same band on the next screen's divider,
+-- release sweeps it back out, fadeOut crossfades it into the
+-- divider the next scene already carries.
+function Transitions.slashSettle(parent, opts)
+    opts = opts or {}
+    local targetX = opts.x or W * 0.545
+    local fromX = opts.fromX or -70
+    local band = opts.band
+        or Transitions.slashBand(parent, fromX, opts)
+    if opts.band and parent and band:getParent() ~= parent then
+        band:removeFromParent()
+        parent:addChild(band, opts.z or 1)
+    end
+    local state = { band = band, x = targetX, settled = false }
+    local function slide(toX, dur, ease, onDone)
+        if state.tween then state.tween.done = true end
+        local startX = band:getPositionX()
+        state.x = toX
+        state.tween = Transitions.tween(band, dur, function(e)
+            band:setPosition(startX + (toX - startX) * e, H / 2)
+        end, { ease = ease, onDone = onDone })
+        return state.tween
+    end
+    function state.moveTo(toX, dur, onDone)
+        return slide(toX, dur or 0.22,
+            function(p) return Transitions.easeOutBack(p, 1.1) end,
+            onDone)
+    end
+    function state.release(onDone)
+        return slide(-90, Transitions.DUR.slashRelease,
+            Transitions.easeIn, function()
+                band:removeFromParent()
+                if onDone then onDone() end
+            end)
+    end
+    function state.fadeOut(dur, onDone)
+        Transitions.cascade(band)
+        local from = band:getOpacity()
+        return Transitions.tween(band, dur or 0.45, function(e)
+            band:setOpacity(math.floor(from * (1 - e) + 0.5))
+        end, { ease = Transitions.easeInOut, onDone = function()
+            band:removeFromParent()
+            if onDone then onDone() end
+        end })
+    end
+    band:setPosition(fromX, H / 2)
+    slide(targetX, opts.dur or Transitions.DUR.slashSettle,
+        function(p) return Transitions.easeOutBack(p, 1.1) end,
+        function()
+            state.settled = true
+            if opts.onSettled then opts.onSettled(state) end
+        end)
+    return state
+end
+
+-- Settings-style running halftone: red dots drifting right on a
+-- fixed grid, only right of the slash divider. One DrawNode per
+-- row so each row starts clear of the diagonal.
+Transitions.DOTS = {
+    spacing = 14, size = 2.2, speed = 6,
+    color = { 0.55, 0.05, 0.10 }, alpha = 0.35,
+}
+
+function Transitions.runningDots(parent, opts)
+    opts = opts or {}
+    local D = Transitions.DOTS
+    local spacing = opts.spacing or D.spacing
+    local size = opts.size or D.size
+    local speed = opts.speed or D.speed
+    local c = opts.color or D.color
+    local alpha = opts.alpha or D.alpha
+    local slashX = opts.slashX or W * 0.545
+    local tan = math.tan((opts.angle or Transitions.SLASH.angle)
+        * math.pi / 180)
+    local node = ax.Node:create()
+    node:setPosition(0, 0)
+    if parent then parent:addChild(node, opts.z or 1) end
+    node._runningDots = true
+    local rows = {}
+    local y0, y1 = opts.y0 or 6, opts.y1 or (H - 6)
+    for y = y0, y1, spacing do
+        local startX = slashX + tan * (y - H / 2) + 16
+        if opts.x0 then startX = math.max(startX, opts.x0) end
+        local row = ax.DrawNode:create()
+        local x = startX
+        while x < W + spacing do
+            row:drawSolidRect(ax.p(x, y), ax.p(x + size, y + size),
+                ax.c4f(c[1], c[2], c[3], alpha))
+            x = x + spacing
+        end
+        node:addChild(row, 0)
+        rows[#rows + 1] = row
+    end
+    local state = { node = node, rows = rows, t = 0 }
+    node:scheduleUpdateWithPriorityLua(function(dt)
+        if not node:getParent() then return end
+        state.t = state.t + (dt or 0)
+        local off = (state.t * speed) % spacing
+        for _, row in ipairs(rows) do row:setPositionX(off) end
+        if opts.onTick then opts.onTick(node, dt) end
+    end, 0)
+    node._dotsState = state
+    return node, state
+end
+
+-- Staggered rise-and-fade entrance for a group of overlay pieces.
+function Transitions.staggerIn(nodes, opts)
+    opts = opts or {}
+    local dur = opts.dur or Transitions.DUR.stagger
+    local step = opts.step or 0.05
+    local dy = opts.dy or 14
+    for i, node in ipairs(nodes or {}) do
+        if node then
+            local x, y = node:getPositionX(), node:getPositionY()
+            local final = node:getOpacity()
+            node._transitionFinal = final
+            Transitions.tween(node, dur, function(e)
+                Transitions.cascade(node)
+                node:setOpacity(math.floor(final * e + 0.5))
+                node:setPosition(x, y - dy * (1 - e))
+            end, { delay = (opts.delay or 0) + (i - 1) * step,
+                ease = Transitions.easeOutQuart })
+        end
+    end
+end
+
+-- Soft confirm pulse with no travelling line, for screens that
+-- used to sweep a red band across on every locked pick.
+function Transitions.confirmPulse(parent, opts)
+    opts = opts or {}
+    local sheet = ax.LayerColor:create(ax.c4b(255, 255, 255, 0))
+    sheet:setContentSize(ax.size(W, H))
+    sheet:setPosition(0, 0)
+    if parent then parent:addChild(sheet, opts.z or 900) end
+    local peak = opts.alpha or 36
+    return Transitions.tween(sheet, opts.dur or 0.24, function(e, p)
+        local a = p < 0.35 and (p / 0.35) or (1 - (p - 0.35) / 0.65)
+        sheet:setOpacity(math.floor(peak * a + 0.5))
+    end, { ease = function(p) return p end, onDone = function()
+        sheet:removeFromParent()
+        if opts.onDone then opts.onDone() end
+    end })
 end
 
 return Transitions

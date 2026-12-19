@@ -1,7 +1,11 @@
 -- In-app update popup (Ide C): auto-check once per boot, popup on
 -- every main-menu entry while an update is available, until the
--- player taps LEWATI for this session. All __rust.update_* calls
--- are guarded so older runtimes simply never show anything.
+-- player taps LEWATI for this session. Manual check (settings
+-- "Check for update", status.manual) always shows its result:
+-- checking, available, already up to date, or offline/error.
+-- The auto popup stays silent on up-to-date/offline. All
+-- __rust.update_* calls are guarded so older runtimes simply
+-- never show anything.
 local Defines = require "game.Defines"
 local Util = require "game.util"
 local MenuText = require "game.MenuText"
@@ -362,16 +366,95 @@ local function renderDone(s, st)
     end
 end
 
+-- Menunggu izin install sumber lain: bukan failed. User
+-- mengizinkan di layar sistem lalu kembali, update lanjut
+-- sendiri; IZINKAN membuka lagi layar izinnya.
+local function renderWaiting(s, st)
+    local pw, _, cx, cy = panelGeom()
+    s.texts.title = "IZIN INSTALL"
+    label(s.content, s.texts.title, 25, YELLOW, cx, cy + 76)
+    versionLine(s, st, cy + 44)
+    messageBlock(s, st,
+        "Izinkan install aplikasi dari game ini, lalu kembali.")
+    local bw = math.min(210, (pw - 70) / 2)
+    s.buttons.allow = button(s.content, cx - bw / 2 - 8, cy - 74, bw,
+        "IZINKAN", true, function()
+            Audio.playEffect("asset/Audio/Menu/confirm.ogg")
+            callRust("update_request_permission")
+            poll(s)
+        end)
+    s.buttons.cancel = button(s.content, cx + bw / 2 + 8, cy - 74, bw,
+        "BATAL", false, function()
+            Audio.playEffect("asset/Audio/Menu/cancel.ogg")
+            s.cancelling = true
+            callRust("update_cancel")
+            poll(s)
+        end)
+end
+
 local function renderError(s, st)
-    local _, _, cx, cy = panelGeom()
-    s.texts.title = "UPDATE FAILED"
+    local pw, _, cx, cy = panelGeom()
+    -- Manual check failing (offline) is a check result, not a
+    -- failed download: title and buttons say so, with a retry.
+    s.texts.title = st.manual and "CHECK FAILED" or "UPDATE FAILED"
     label(s.content, s.texts.title, 25, YELLOW, cx, cy + 76)
     versionLine(s, st, cy + 44)
     messageBlock(s, st, "Update gagal. Coba lagi nanti.")
+    if st.manual then
+        local bw = math.min(210, (pw - 70) / 2)
+        s.buttons.retry = button(s.content, cx - bw / 2 - 8, cy - 74, bw,
+            "COBA LAGI", true, function()
+                Audio.playEffect("asset/Audio/Menu/confirm.ogg")
+                s.view = nil
+                callRust("update_check_manual")
+                poll(s)
+            end)
+        s.buttons.close = button(s.content, cx + bw / 2 + 8, cy - 74, bw,
+            "TUTUP", false, function()
+                Audio.playEffect("asset/Audio/Menu/cancel.ogg")
+                callRust("update_dismiss")
+                closePopup(s, false)
+            end)
+    else
+        s.buttons.close = button(s.content, cx, cy - 74, 200,
+            "TUTUP", true, function()
+                Audio.playEffect("asset/Audio/Menu/cancel.ogg")
+                dismissSession(s)
+            end)
+    end
+end
+
+-- Manual check in flight: shown only for manual checks, the
+-- auto Ide C check never pops up while merely checking.
+local function renderChecking(s, st)
+    local _, _, cx, cy = panelGeom()
+    s.texts.title = "CHECKING FOR UPDATE"
+    label(s.content, s.texts.title, 23, YELLOW, cx, cy + 76)
+    versionLine(s, st, cy + 44)
+    s.texts.message = "Memeriksa update..."
+    label(s.content, s.texts.message, 13, GREY, cx, cy + 10)
+    s.buttons.cancel = button(s.content, cx, cy - 74, 190,
+        "BATAL", false, function()
+            Audio.playEffect("asset/Audio/Menu/cancel.ogg")
+            callRust("update_dismiss")
+            closePopup(s, false)
+        end)
+end
+
+-- Manual check result: already on the latest release. The auto
+-- check never shows this.
+local function renderUpToDate(s, st)
+    local _, _, cx, cy = panelGeom()
+    s.texts.title = "UP TO DATE"
+    label(s.content, s.texts.title, 25, YELLOW, cx, cy + 76)
+    versionLine(s, st, cy + 44)
+    s.texts.message = "Sudah versi terbaru."
+    label(s.content, s.texts.message, 13, GREY, cx, cy + 10)
     s.buttons.close = button(s.content, cx, cy - 74, 200,
         "TUTUP", true, function()
             Audio.playEffect("asset/Audio/Menu/cancel.ogg")
-            dismissSession(s)
+            callRust("update_dismiss")
+            closePopup(s, false)
         end)
 end
 
@@ -391,18 +474,26 @@ render = function(s, st)
     clearContent(s)
     if view == "available" then
         renderAvailable(s, st)
+    elseif view == "waiting_permission" then
+        renderWaiting(s, st)
     elseif view == "downloading" or view == "installing" then
         renderProgress(s, st)
     elseif view == "done" then
         renderDone(s, st)
     elseif view == "error" then
         renderError(s, st)
+    elseif view == "checking" then
+        renderChecking(s, st)
+    elseif view == "uptodate" then
+        renderUpToDate(s, st)
     end
 end
 
 closePopup = function(s, markDismissed)
     if markDismissed then _G.__updateDismissed = true end
-    stopTicker(s)
+    -- The ticker stays alive while this menu lives: a manual
+    -- check from settings must still surface after LEWATI /
+    -- TUTUP. It only polls status; auto popups stay dismissed.
     if s.layer then
         Transitions.dismiss(s.layer)
         if s.menu._popup == s.layer then s.menu._popup = nil end
@@ -412,7 +503,6 @@ closePopup = function(s, markDismissed)
         s.layer = nil
         s.view = nil
     end
-    if session == s then session = nil end
 end
 
 -- LEWATI / error TUTUP: no more popup for the rest of this boot.
@@ -429,18 +519,22 @@ function Update._closeRequest(s)
         dismissSession(s) -- back = LEWATI
     elseif s.view == "done" then
         closePopup(s, true)
+    elseif s.view == "checking" or s.view == "uptodate" then
+        callRust("update_dismiss")
+        closePopup(s, false)
     elseif s.view == "error" then
-        dismissSession(s)
+        if s.lastStatus and s.lastStatus.manual then
+            callRust("update_dismiss")
+            closePopup(s, false)
+        else
+            dismissSession(s)
+        end
     end
-    -- downloading/installing: back does not close the popup
+    -- downloading/installing/waiting: back does not close
 end
 
 poll = function(s)
     if session ~= s then return end
-    if _G.__updateDismissed and not s.layer then
-        stopTicker(s)
-        return
-    end
     local st = fetchStatus()
     if not st then
         stopTicker(s) -- runtime without the feature: stay silent
@@ -450,7 +544,8 @@ poll = function(s)
     local state = st.state
     if state == "available" then s.avail = st end
     if s.cancelling and state ~= "downloading"
-        and state ~= "installing" then
+        and state ~= "installing"
+        and state ~= "waiting_permission" then
         s.cancelling = false
         if state == "idle" or state == "checking" then
             -- Cancel landed on idle: show the available view again.
@@ -458,21 +553,28 @@ poll = function(s)
             st = s.avail or st
         end
     end
-    if state == "available" or state == "downloading"
-        or state == "installing" or state == "done"
-        or (state == "error" and s.layer) then
+    -- Manual check (settings) always shows its result and
+    -- overrides a session LEWATI; the auto Ide C popup shows
+    -- only available/progress/done and stays silent otherwise.
+    local manual = st.manual and true or false
+    if manual then _G.__updateDismissed = false end
+    local show = manual
+        or (not _G.__updateDismissed and (state == "available"
+            or state == "waiting_permission"
+            or state == "downloading" or state == "installing"
+            or state == "done"
+            or (state == "error" and s.layer)))
+    if show and state ~= "idle" then
         if s.layer or not s.menu._popup then
             render(s, st)
         end
         -- else: another popup is up; keep polling until it closes
-    elseif state == "uptodate" or state == "error" then
-        -- Offline / no update: never a popup.
-        if not s.layer then stopTicker(s) end
-    else -- idle / checking
-        if not s.layer and s.waited > CHECK_TIMEOUT then
-            stopTicker(s)
-        end
+    elseif s.layer and state == "idle" and not manual then
+        -- Dismissed elsewhere; take the popup down.
+        closePopup(s, false)
     end
+    -- The ticker keeps polling while this menu lives so a later
+    -- manual check from settings still surfaces.
 end
 
 function Update.attach(menu)
@@ -480,7 +582,9 @@ function Update.attach(menu)
     if not rustFn("update_status") then return end
     if session then stopTicker(session) end
     session = nil
-    if _G.__updateDismissed then return end
+    -- Even after LEWATI the session/ticker is created: auto
+    -- popups stay dismissed, but a manual check from settings
+    -- must still be able to show its result on this menu.
 
     if not _G.__updateChecked then
         _G.__updateChecked = true
@@ -505,6 +609,18 @@ function Update.attach(menu)
             poll(s)
         end
     end, 0)
+end
+
+-- Manual check entry for scripts/harness; the settings row
+-- triggers the same path from Rust (updater::check_manual) and
+-- this session's ticker picks the manual result up.
+function Update.checkManual(menu)
+    _G.__updateDismissed = false
+    if menu and (not session or session.menu ~= menu) then
+        Update.attach(menu)
+    end
+    callRust("update_check_manual")
+    if session then poll(session) end
 end
 
 return Update
